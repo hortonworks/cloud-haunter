@@ -1,5 +1,7 @@
 package types
 
+import "errors"
+
 // CloudType type of the cloud
 type CloudType string
 
@@ -47,3 +49,12 @@ type CloudProvider interface {
 	GetResources() ([]*Resource, error)
 	TerminateResources(*ResourceContainer) []error
 }
+
+// ErrNotSupported is wrapped by the error a provider returns for an operation it does not implement.
+// It is not a failure of the provider, an operation skips it.
+var ErrNotSupported = errors.New("not supported")
+
+// ErrPartialResult is wrapped by the error a provider returns along with the items it could still collect, e.g. when
+// some AWS regions failed but the others were listed completely. It is not a failure of the provider, an operation
+// logs it and keeps the items.
+var ErrPartialResult = errors.New("partial result")
