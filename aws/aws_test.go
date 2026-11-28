@@ -1,11 +1,21 @@
 package aws
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/service/cloudformation"
 	"github.com/aws/aws-sdk-go/service/cloudtrail"
 	"github.com/aws/aws-sdk-go/service/cloudwatch"
@@ -1039,4 +1049,252 @@ func getVpcTags() []*ec2.Tag {
 			Value: aws.String("test-vpc"),
 		},
 	}
+}
+
+// emptyTokenEc2Client returns a non-nil but empty NextToken, which must be
+// treated as the last page rather than re-requesting page 1 forever.
+type emptyTokenEc2Client struct {
+	mockEc2Client
+}
+
+func (t emptyTokenEc2Client) DescribeVpcs(input *ec2.DescribeVpcsInput) (*ec2.DescribeVpcsOutput, error) {
+	out, err := t.mockEc2Client.DescribeVpcs(input)
+	out.NextToken = aws.String("")
+	return out, err
+}
+
+type emptyMarkerElbClient struct {
+	mockElbClient
+}
+
+func (t emptyMarkerElbClient) DescribeLoadBalancers(input *elb.DescribeLoadBalancersInput) (*elb.DescribeLoadBalancersOutput, error) {
+	out, err := t.mockElbClient.DescribeLoadBalancers(input)
+	out.NextMarker = aws.String("")
+	return out, err
+}
+
+// runWithTimeout drains operationChannel and fails the test if fn does not
+// return within 2s (a pagination regression would loop forever).
+func runWithTimeout(t *testing.T, operationChannel chan string, fn func() []*types.Resource) []*types.Resource {
+	t.Helper()
+	go func() {
+		for range operationChannel {
+			// ignore
+		}
+	}()
+	done := make(chan []*types.Resource, 1)
+	go func() {
+		done <- fn()
+	}()
+	select {
+	case resources := <-done:
+		return resources
+	case <-time.After(2 * time.Second):
+		t.Fatal("pagination did not terminate on empty next token")
+		return nil
+	}
+}
+
+func TestGetVpcsStopsOnEmptyNextToken(t *testing.T) {
+	operationChannel := make(chan string)
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": emptyTokenEc2Client{mockEc2Client{operationChannel: operationChannel}},
+	}
+
+	resources := runWithTimeout(t, operationChannel, func() []*types.Resource {
+		resources, err := getVpcs(testCfg(), types.AWS, ec2Clients)
+		assert.Nil(t, err)
+		return resources
+	})
+
+	assert.Equal(t, 1, len(resources))
+}
+
+func TestGetLoadBalancersStopsOnEmptyNextMarker(t *testing.T) {
+	operationChannel := make(chan string)
+	elbClients := map[string]elbClient{
+		"eu-central-1": emptyMarkerElbClient{mockElbClient{operationChannel: operationChannel}},
+	}
+
+	resources := runWithTimeout(t, operationChannel, func() []*types.Resource {
+		resources, err := getLoadBalancers(testCfg(), types.AWS, elbClients)
+		assert.Nil(t, err)
+		return resources
+	})
+
+	assert.Equal(t, 1, len(resources))
+}
+
+func TestNewHTTPTransportResponseHeaderTimeout(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	t.Cleanup(func() {
+		close(block)
+		srv.Close()
+	})
+
+	client := &http.Client{Transport: newHTTPTransport(time.Second, 200*time.Millisecond)}
+	start := time.Now()
+	resp, err := client.Get(srv.URL)
+	elapsed := time.Since(start)
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	assert.Error(t, err)
+	assert.True(t, elapsed < 1500*time.Millisecond, "request took %s", elapsed)
+}
+
+func TestNewHTTPTransportDialTimeout(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	client := &http.Client{Transport: newHTTPTransport(200*time.Millisecond, time.Second)}
+	start := time.Now()
+	resp, err := client.Get("https://10.255.255.1:443/")
+	elapsed := time.Since(start)
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	if err == nil {
+		t.Skip("non-routable address unexpectedly reachable in this environment")
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Skipf("dial did not time out in this environment: %v", err)
+	}
+	assert.True(t, elapsed < 1500*time.Millisecond, "dial took %s", elapsed)
+}
+
+func resetUnreachableRegions(t *testing.T) {
+	clear := func() {
+		unreachableRegions.Range(func(k, _ interface{}) bool {
+			unreachableRegions.Delete(k)
+			return true
+		})
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
+type fakeRoundTripper struct {
+	calls int
+	err   error
+}
+
+func (f *fakeRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls++
+	return nil, f.err
+}
+
+func TestRegionCircuitBreakerMarksRegionOnDialError(t *testing.T) {
+	resetUnreachableRegions(t)
+	next := &fakeRoundTripper{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")}}
+	breaker := &regionCircuitBreaker{region: "me-south-1", next: next}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+
+	_, err := breaker.RoundTrip(req)
+	assert.Error(t, err)
+	_, marked := unreachableRegions.Load("me-south-1")
+	assert.True(t, marked)
+
+	_, err = breaker.RoundTrip(req)
+	assert.True(t, errors.Is(err, errRegionUnreachable))
+	assert.Equal(t, 1, next.calls)
+}
+
+func TestRegionCircuitBreakerMarksRegionOnDNSError(t *testing.T) {
+	resetUnreachableRegions(t)
+	next := &fakeRoundTripper{err: &url.Error{Op: "Get", URL: "http://x", Err: &net.DNSError{Err: "no such host", Name: "x"}}}
+	breaker := &regionCircuitBreaker{region: "r-dns", next: next}
+
+	_, _ = breaker.RoundTrip(httptest.NewRequest(http.MethodGet, "http://x", nil))
+	_, marked := unreachableRegions.Load("r-dns")
+	assert.True(t, marked)
+}
+
+func TestRegionCircuitBreakerIgnoresNonConnectionErrors(t *testing.T) {
+	resetUnreachableRegions(t)
+	for _, e := range []error{
+		errors.New("boom"),
+		errors.New("net/http: timeout awaiting response headers"),
+		&net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")},
+	} {
+		next := &fakeRoundTripper{err: e}
+		breaker := &regionCircuitBreaker{region: "eu-west-1", next: next}
+		req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+		_, err := breaker.RoundTrip(req)
+		assert.Equal(t, e, err)
+		_, _ = breaker.RoundTrip(req)
+		assert.Equal(t, 2, next.calls)
+	}
+	_, marked := unreachableRegions.Load("eu-west-1")
+	assert.False(t, marked)
+}
+
+func TestRegionCircuitBreakerIgnoresCancelledContext(t *testing.T) {
+	resetUnreachableRegions(t)
+	next := &fakeRoundTripper{err: &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}}
+	breaker := &regionCircuitBreaker{region: "eu-west-2", next: next}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = breaker.RoundTrip(httptest.NewRequest(http.MethodGet, "http://example.com", nil).WithContext(ctx))
+	_, marked := unreachableRegions.Load("eu-west-2")
+	assert.False(t, marked)
+}
+
+func TestRegionCircuitBreakerEmptyRegionPassThrough(t *testing.T) {
+	resetUnreachableRegions(t)
+	next := &fakeRoundTripper{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("refused")}}
+	breaker := &regionCircuitBreaker{next: next}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	_, _ = breaker.RoundTrip(req)
+	_, _ = breaker.RoundTrip(req)
+	assert.Equal(t, 2, next.calls)
+}
+
+func TestNewSessionSkipsUnreachableRegion(t *testing.T) {
+	resetUnreachableRegions(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	addr := l.Addr().String()
+	assert.NoError(t, l.Close())
+
+	const region = "test-unreachable-1"
+	sess, err := newSession(func(c *aws.Config) {
+		c.Region = aws.String(region)
+		c.Endpoint = aws.String("http://" + addr)
+		c.DisableSSL = aws.Bool(true)
+		c.Credentials = credentials.NewStaticCredentials("AKID", "SECRET", "")
+	})
+	assert.NoError(t, err)
+	attempts := 0
+	sess.Handlers.Send.PushFront(func(*request.Request) { attempts++ })
+	client := ec2.New(sess)
+
+	_, err = client.DescribeVpcs(&ec2.DescribeVpcsInput{})
+	assert.Error(t, err)
+	assert.True(t, isRegionUnreachable(err))
+	_, marked := unreachableRegions.Load(region)
+	assert.True(t, marked)
+	assert.Equal(t, 1, attempts, "the dial failure itself must not be retried")
+
+	start := time.Now()
+	_, err = client.DescribeVpcs(&ec2.DescribeVpcsInput{})
+	assert.Less(t, time.Since(start), 100*time.Millisecond)
+	assert.True(t, isRegionUnreachable(err))
+	assert.Equal(t, 2, attempts, "the short-circuited call must not be retried")
+}
+
+func TestIsRegionUnreachable(t *testing.T) {
+	wrapped := awserr.New(request.ErrCodeRequestError, "send request failed",
+		&url.Error{Op: "Post", URL: "http://x", Err: fmt.Errorf("%w: r", errRegionUnreachable)})
+	assert.True(t, isRegionUnreachable(wrapped))
+	assert.False(t, isRegionUnreachable(awserr.New("X", "y", errors.New("boom"))))
+	assert.False(t, isRegionUnreachable(nil))
 }

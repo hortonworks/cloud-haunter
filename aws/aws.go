@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/autoscaling"
 	"github.com/aws/aws-sdk-go/service/cloudtrail"
@@ -52,6 +54,10 @@ const (
 	awsBulkOperationSize                      = 50
 	awsApiOperationRateLimit                  = 1000
 	awsApiOperationRateLimitIntervalInSeconds = 30
+
+	// HTTP timeouts keep an unreachable regional endpoint from blocking the whole run.
+	awsHTTPDialTimeout           = 10 * time.Second
+	awsHTTPResponseHeaderTimeout = 30 * time.Second
 )
 
 var rateLimiter = rate.NewLimiter(rate.Every(time.Duration(awsApiOperationRateLimitIntervalInSeconds)*time.Second), awsApiOperationRateLimit)
@@ -250,7 +256,7 @@ func (p awsProvider) GetResources() ([]*types.Resource, error) {
 
 func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[string]ec2Client) ([]*types.Resource, error) {
 	log.Debug("[AWS] Fetching VPCs")
-	vpcChan := make(chan *types.Resource, 5)
+	vpcChan := make(chan *types.Resource)
 	wg := sync.WaitGroup{}
 	wg.Add(len(ec2Clients))
 
@@ -264,27 +270,27 @@ func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[strin
 				if vpcsErr != nil {
 					log.Errorf("[AWS] Failed to fetch VPCs in region %s, err: %s", region, vpcsErr)
 					return
-				} else {
-					for _, vpc := range vpcsOutput.Vpcs {
-						tags := make(map[string]string)
-						for _, tag := range vpc.Tags {
-							tags[*tag.Key] = *tag.Value
-						}
-
-						newVpc := &types.Resource{
-							ID:           *vpc.VpcId,
-							Name:         tags["Name"],
-							CloudType:    cloudType,
-							Region:       region,
-							Tags:         tags,
-							Owner:        tags[cfg.OwnerLabel],
-							ResourceType: types.Vpc,
-						}
-						vpcChan <- newVpc
-					}
 				}
-				if vpcsOutput.NextToken != nil {
-					ec2Request.SetNextToken(*vpcsOutput.NextToken)
+				log.Debugf("[AWS] Returned number of VPCs in region %s: %d", region, len(vpcsOutput.Vpcs))
+				for _, vpc := range vpcsOutput.Vpcs {
+					tags := make(map[string]string)
+					for _, tag := range vpc.Tags {
+						tags[*tag.Key] = *tag.Value
+					}
+
+					newVpc := &types.Resource{
+						ID:           *vpc.VpcId,
+						Name:         tags["Name"],
+						CloudType:    cloudType,
+						Region:       region,
+						Tags:         tags,
+						Owner:        tags[cfg.OwnerLabel],
+						ResourceType: types.Vpc,
+					}
+					vpcChan <- newVpc
+				}
+				if token := aws.StringValue(vpcsOutput.NextToken); token != "" {
+					ec2Request.SetNextToken(token)
 				} else {
 					break
 				}
@@ -302,6 +308,7 @@ func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[strin
 		vpcs = append(vpcs, vpc)
 	}
 
+	log.Debugf("[AWS] Total number of VPCs: %d", len(vpcs))
 	return vpcs, nil
 }
 
@@ -347,8 +354,8 @@ func getLoadBalancers(cfg *config.Config, cloudType types.CloudType, elbClients 
 						lbChan <- newLoadBalancer
 					}
 				}
-				if loadBalancersOutput.NextMarker != nil {
-					elbRequest.SetMarker(*loadBalancersOutput.NextMarker)
+				if token := aws.StringValue(loadBalancersOutput.NextMarker); token != "" {
+					elbRequest.SetMarker(token)
 				} else {
 					break
 				}
@@ -366,6 +373,7 @@ func getLoadBalancers(cfg *config.Config, cloudType types.CloudType, elbClients 
 		loadBalancers = append(loadBalancers, lb)
 	}
 
+	log.Debugf("[AWS] Total number of load balancers: %d", len(loadBalancers))
 	return loadBalancers, nil
 }
 
@@ -1616,11 +1624,12 @@ func cleanupStorages(cfg *config.Config, s3Clients map[string]s3Client, storageC
 					if listObjectsErr != nil {
 						log.Errorf("[AWS] Failed to list objects of the bucket: %s", listObjectsErr)
 						errChan <- listObjectsErr
+						break
 					}
 
 					objects = append(objects, listObjectsOutput.Contents...)
 
-					if *listObjectsOutput.IsTruncated {
+					if aws.BoolValue(listObjectsOutput.IsTruncated) && aws.StringValue(listObjectsOutput.NextContinuationToken) != "" {
 						listObjectsInput.ContinuationToken = listObjectsOutput.NextContinuationToken
 					} else {
 						break
@@ -1812,8 +1821,8 @@ func getInstances(cfg *config.Config, cloudType types.CloudType, ec2Clients map[
 						instChan <- i
 					}
 				}
-				if instanceResult.NextToken != nil {
-					request.SetNextToken(*instanceResult.NextToken)
+				if token := aws.StringValue(instanceResult.NextToken); token != "" {
+					request.SetNextToken(token)
 				} else {
 					break
 				}
@@ -1860,8 +1869,8 @@ func getCFStacks(cfg *config.Config, cloudType types.CloudType, cfClients map[st
 					stack := newStack(cfg, cloudType, s, region)
 					cfChan <- stack
 				}
-				if stackResult.NextToken != nil {
-					nextToken = *stackResult.NextToken
+				if token := aws.StringValue(stackResult.NextToken); token != "" {
+					nextToken = token
 				} else {
 					break
 				}
@@ -1932,8 +1941,8 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						}
 					}
 				}
-				if loadBalancersOutput.NextMarker != nil {
-					elbRequest.SetMarker(*loadBalancersOutput.NextMarker)
+				if token := aws.StringValue(loadBalancersOutput.NextMarker); token != "" {
+					elbRequest.SetMarker(token)
 				} else {
 					break
 				}
@@ -1974,8 +1983,8 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						securityGroupsByGroup[group] = append(securityGroupsByGroup[group], sg)
 					}
 				}
-				if securityGroupsOutput.NextToken != nil {
-					securityGroupsRequest.SetNextToken(*securityGroupsOutput.NextToken)
+				if token := aws.StringValue(securityGroupsOutput.NextToken); token != "" {
+					securityGroupsRequest.SetNextToken(token)
 				} else {
 					break
 				}
@@ -1996,8 +2005,8 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						}
 					}
 				}
-				if output.NextToken != nil {
-					alarmRequest.SetNextToken(*output.NextToken)
+				if token := aws.StringValue(output.NextToken); token != "" {
+					alarmRequest.SetNextToken(token)
 				} else {
 					break
 				}
@@ -2014,8 +2023,8 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 				for _, r := range instancesOutput.Reservations {
 					awsInstances = append(awsInstances, r.Instances...)
 				}
-				if instancesOutput.NextToken != nil {
-					ec2Request.SetNextToken(*instancesOutput.NextToken)
+				if token := aws.StringValue(instancesOutput.NextToken); token != "" {
+					ec2Request.SetNextToken(token)
 				} else {
 					break
 				}
@@ -2392,8 +2401,8 @@ func getAlerts(cloudType types.CloudType, cloudWatchClients map[string]cloudWatc
 					}
 					alertChan <- &alert
 				}
-				if output.NextToken != nil {
-					input.SetNextToken(*output.NextToken)
+				if token := aws.StringValue(output.NextToken); token != "" {
+					input.SetNextToken(token)
 				} else {
 					break
 				}
@@ -2668,20 +2677,113 @@ func (c *ThrottledTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return c.roundTripperWrap.RoundTrip(r)
 }
 
+// newHTTPTransport returns an http.Transport with bounded dial, TLS handshake and
+// response header timeouts, honoring proxy settings from the environment.
+func newHTTPTransport(dialTimeout, responseHeaderTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          100,
+	}
+}
+
 func newSession(configure func(*aws.Config)) (*session.Session, error) {
-	httpClient := &http.Client{
-		Transport: NewThrottledTransport(rateLimiter, &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		})}
 	maxRetries := MAX_RETRIES
 	config := aws.Config{
-		HTTPClient: httpClient,
 		MaxRetries: &maxRetries,
 	}
 	if configure != nil {
 		configure(&config)
 	}
-	return session.NewSession(&config)
+	// The circuit breaker wraps the throttled transport, so calls to a region
+	// already known to be unreachable fail fast without waiting on the limiter.
+	config.HTTPClient = &http.Client{
+		Transport: &regionCircuitBreaker{
+			region: aws.StringValue(config.Region),
+			next:   NewThrottledTransport(rateLimiter, newHTTPTransport(awsHTTPDialTimeout, awsHTTPResponseHeaderTimeout)),
+		},
+	}
+	sess, err := session.NewSession(&config)
+	if err != nil {
+		return nil, err
+	}
+	sess.Handlers.Send.PushBack(func(r *request.Request) {
+		if r.Error != nil && isRegionUnreachable(r.Error) {
+			r.Retryable = aws.Bool(false)
+		}
+	})
+	return sess, nil
+}
+
+// unreachableRegions holds the regions (string -> struct{}) whose endpoints
+// failed to connect. Every later API call to them fails immediately.
+var unreachableRegions sync.Map
+
+var errRegionUnreachable = errors.New("region is unreachable")
+
+// regionCircuitBreaker short-circuits requests to a region after its first
+// connection-phase failure (dial error or DNS failure). An empty region
+// (global clients such as IAM) is a pass-through.
+type regionCircuitBreaker struct {
+	region string
+	next   http.RoundTripper
+}
+
+func (b *regionCircuitBreaker) RoundTrip(r *http.Request) (*http.Response, error) {
+	if b.region == "" {
+		return b.next.RoundTrip(r)
+	}
+	if _, ok := unreachableRegions.Load(b.region); ok {
+		return nil, fmt.Errorf("%w: %s", errRegionUnreachable, b.region)
+	}
+	resp, err := b.next.RoundTrip(r)
+	// A cancelled/expired request context is the caller's doing, not the region's.
+	if err != nil && r.Context().Err() == nil && isConnectionFailure(err) {
+		if _, loaded := unreachableRegions.LoadOrStore(b.region, struct{}{}); !loaded {
+			log.Warnf("[AWS] Region %s is unreachable (%s), skipping further API calls to it", b.region, err)
+		}
+		// Wrap the sentinel so the SDK does not retry this attempt either.
+		return resp, fmt.Errorf("%w: %s: %w", errRegionUnreachable, b.region, err)
+	}
+	return resp, err
+}
+
+// isConnectionFailure reports whether err happened while establishing the
+// connection (TCP dial or DNS resolution), as opposed to TLS, response header
+// timeouts or HTTP status errors. Note: a dial timeout matches
+// context.DeadlineExceeded via errors.Is, so cancellation is checked by the
+// caller on the request context instead.
+func isConnectionFailure(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// isRegionUnreachable reports whether err (possibly wrapped by the SDK in
+// awserr.Error, which does not implement Unwrap) stems from an unreachable region.
+func isRegionUnreachable(err error) bool {
+	for err != nil {
+		if errors.Is(err, errRegionUnreachable) {
+			return true
+		}
+		awsErr, ok := err.(awserr.Error)
+		if !ok {
+			return false
+		}
+		err = awsErr.OrigErr()
+	}
+	return false
 }
 
 func newInstance(cfg *config.Config, cloudType types.CloudType, inst *ec2.Instance) *types.Instance {
