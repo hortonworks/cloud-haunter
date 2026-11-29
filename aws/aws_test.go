@@ -322,7 +322,108 @@ func TestDeleteLoadBalancers(t *testing.T) {
 	assert.Equal(t, "ModifyLoadBalancerAttributes:lb-1", <-operationChannel)
 	assert.Equal(t, "DescribeVpcEndpointServiceConfigurations", <-operationChannel)
 	assert.Equal(t, "DeleteVpcEndpointServiceConfigurations:service-id-1", <-operationChannel)
+	assert.Equal(t, "DescribeTargetGroups:lb-1", <-operationChannel)
 	assert.Equal(t, "DeleteLoadBalancer:lb-1", <-operationChannel)
+	assert.Equal(t, "DeleteTargetGroup:tg-1", <-operationChannel)
+	_, open := <-operationChannel
+	assert.False(t, open)
+}
+
+type sharedTargetGroupElbClient struct {
+	mockElbClient
+}
+
+func (t sharedTargetGroupElbClient) DescribeTargetGroups(input *elb.DescribeTargetGroupsInput) (*elb.DescribeTargetGroupsOutput, error) {
+	t.operationChannel <- "DescribeTargetGroups:" + *input.LoadBalancerArn
+	return &elb.DescribeTargetGroupsOutput{
+		TargetGroups: []*elb.TargetGroup{
+			{
+				TargetGroupArn:   aws.String("tg-1"),
+				LoadBalancerArns: []*string{input.LoadBalancerArn, aws.String("lb-surviving")},
+			},
+		},
+	}, nil
+}
+
+func TestDeleteLoadBalancersSkipsSharedTargetGroup(t *testing.T) {
+	operationChannel := make(chan string)
+
+	elbClients := map[string]elbClient{
+		"eu-central-1": sharedTargetGroupElbClient{mockElbClient{operationChannel: operationChannel}},
+	}
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": mockEc2Client{operationChannel: operationChannel},
+	}
+	lbs := []*types.Resource{
+		{
+			ID:           "lb-1",
+			Name:         "lb-1-name",
+			Created:      NOW,
+			Owner:        OWNER,
+			CloudType:    types.AWS,
+			Region:       "eu-central-1",
+			ResourceType: types.LoadBalancer,
+		},
+	}
+
+	go func() {
+		defer close(operationChannel)
+
+		deleteLoadBalancers(testCfg(), elbClients, ec2Clients, lbs)
+	}()
+
+	assert.Equal(t, "ModifyLoadBalancerAttributes:lb-1", <-operationChannel)
+	assert.Equal(t, "DescribeVpcEndpointServiceConfigurations", <-operationChannel)
+	assert.Equal(t, "DeleteVpcEndpointServiceConfigurations:service-id-1", <-operationChannel)
+	assert.Equal(t, "DescribeTargetGroups:lb-1", <-operationChannel)
+	assert.Equal(t, "DeleteLoadBalancer:lb-1", <-operationChannel)
+	_, open := <-operationChannel
+	assert.False(t, open, "shared target group must not be deleted")
+}
+
+type failingEndpointServiceEc2Client struct {
+	mockEc2Client
+}
+
+func (t failingEndpointServiceEc2Client) DescribeVpcEndpointServiceConfigurations(input *ec2.DescribeVpcEndpointServiceConfigurationsInput) (*ec2.DescribeVpcEndpointServiceConfigurationsOutput, error) {
+	t.operationChannel <- "DescribeVpcEndpointServiceConfigurations"
+	return nil, errors.New("describe endpoint services failed")
+}
+
+func TestDeleteLoadBalancersEndpointServiceDescribeError(t *testing.T) {
+	operationChannel := make(chan string)
+
+	elbClients := map[string]elbClient{
+		"eu-central-1": mockElbClient{operationChannel: operationChannel},
+	}
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": failingEndpointServiceEc2Client{mockEc2Client{operationChannel: operationChannel}},
+	}
+	lbs := []*types.Resource{
+		{
+			ID:           "lb-1",
+			Name:         "lb-1-name",
+			CloudType:    types.AWS,
+			Region:       "eu-central-1",
+			ResourceType: types.LoadBalancer,
+		},
+	}
+
+	var errs []error
+	go func() {
+		defer close(operationChannel)
+
+		errs = deleteLoadBalancers(testCfg(), elbClients, ec2Clients, lbs)
+	}()
+
+	assert.Equal(t, "ModifyLoadBalancerAttributes:lb-1", <-operationChannel)
+	assert.Equal(t, "DescribeVpcEndpointServiceConfigurations", <-operationChannel)
+	assert.Equal(t, "DescribeTargetGroups:lb-1", <-operationChannel)
+	assert.Equal(t, "DeleteLoadBalancer:lb-1", <-operationChannel)
+	assert.Equal(t, "DeleteTargetGroup:tg-1", <-operationChannel)
+	_, open := <-operationChannel
+	assert.False(t, open)
+	assert.Len(t, errs, 1)
 }
 
 func TestRemoveCfStack(t *testing.T) {
@@ -384,7 +485,10 @@ func TestRemoveCfStack(t *testing.T) {
 	assert.Equal(t, "DeleteSecurityGroup:custom-group-id", <-operationChannel)
 	assert.Equal(t, "DeleteVpc:vpc-id", <-operationChannel)
 	assert.Equal(t, "ModifyLoadBalancerAttributes:elb-arn", <-operationChannel)
+	assert.Equal(t, "DescribeVpcEndpointServiceConfigurations", <-operationChannel)
+	assert.Equal(t, "DescribeTargetGroups:elb-arn", <-operationChannel)
 	assert.Equal(t, "DeleteLoadBalancer:elb-arn", <-operationChannel)
+	assert.Equal(t, "DeleteTargetGroup:tg-1", <-operationChannel)
 	assert.Equal(t, "DeleteStack", <-operationChannel)
 	assert.Equal(t, "WaitUntilStackDeleteComplete", <-operationChannel)
 }
@@ -438,13 +542,18 @@ func TestRemoveNativeStack(t *testing.T) {
 		asyncOperations = append(asyncOperations, op)
 	}
 
-	assert.Equal(t, 8, len(asyncOperations))
+	assert.Equal(t, 13, len(asyncOperations))
 	assert.Contains(t, asyncOperations, "DeleteVolume:vol")
 	assert.Contains(t, asyncOperations, "DeleteSecurityGroup:sg")
 	assert.Contains(t, asyncOperations, "ModifyLoadBalancerAttributes:lb-1")
 	assert.Contains(t, asyncOperations, "DeleteLoadBalancer:lb-1")
 	assert.Contains(t, asyncOperations, "ModifyLoadBalancerAttributes:lb-2")
 	assert.Contains(t, asyncOperations, "DeleteLoadBalancer:lb-2")
+	assert.Contains(t, asyncOperations, "DescribeTargetGroups:lb-1")
+	assert.Contains(t, asyncOperations, "DescribeTargetGroups:lb-2")
+	assert.Contains(t, asyncOperations, "DeleteTargetGroup:tg-1")
+	assert.Contains(t, asyncOperations, "DescribeVpcEndpointServiceConfigurations")
+	assert.Contains(t, asyncOperations, "DeleteVpcEndpointServiceConfigurations:service-id-1")
 	assert.Contains(t, asyncOperations, "ReleaseAddress:ip")
 	assert.Contains(t, asyncOperations, "DeleteAlarms:alarm")
 }
@@ -467,7 +576,7 @@ func TestGetNativeStacks(t *testing.T) {
 	go func() {
 		defer close(operationChannel)
 
-		stacks, err := getNativeStacks(testCfg(), types.AWS, ec2Clients, elbClients, cwClients, []*types.Stack{})
+		stacks, err := getNativeStacks(testCfg(), types.AWS, ec2Clients, elbClients, cwClients, []*types.Stack{}, nil, nil)
 		assert.Nil(t, err)
 		assert.Equal(t, 1, len(stacks))
 		stack = stacks[0]
@@ -977,11 +1086,6 @@ func (t mockElbClient) DescribeTags(input *elb.DescribeTagsInput) (*elb.Describe
 	}, nil
 }
 
-func (t mockElbClient) DescribeTargetGroups(input *elb.DescribeTargetGroupsInput) (*elb.DescribeTargetGroupsOutput, error) {
-	t.operationChannel <- "DescribeTargetGroups"
-	return &elb.DescribeTargetGroupsOutput{}, nil
-}
-
 func (t mockElbClient) DescribeTargetHealth(input *elb.DescribeTargetHealthInput) (*elb.DescribeTargetHealthOutput, error) {
 	t.operationChannel <- "DescribeTargetHealth"
 	return &elb.DescribeTargetHealthOutput{}, nil
@@ -994,6 +1098,23 @@ func (t mockElbClient) DeleteLoadBalancer(input *elb.DeleteLoadBalancerInput) (*
 
 func (t mockElbClient) ModifyLoadBalancerAttributes(input *elb.ModifyLoadBalancerAttributesInput) (*elb.ModifyLoadBalancerAttributesOutput, error) {
 	t.operationChannel <- "ModifyLoadBalancerAttributes:" + *input.LoadBalancerArn
+	return nil, nil
+}
+
+func (t mockElbClient) DescribeTargetGroups(input *elb.DescribeTargetGroupsInput) (*elb.DescribeTargetGroupsOutput, error) {
+	t.operationChannel <- "DescribeTargetGroups:" + *input.LoadBalancerArn
+	return &elb.DescribeTargetGroupsOutput{
+		TargetGroups: []*elb.TargetGroup{
+			{
+				TargetGroupArn:   aws.String("tg-1"),
+				LoadBalancerArns: []*string{input.LoadBalancerArn},
+			},
+		},
+	}, nil
+}
+
+func (t mockElbClient) DeleteTargetGroup(input *elb.DeleteTargetGroupInput) (*elb.DeleteTargetGroupOutput, error) {
+	t.operationChannel <- "DeleteTargetGroup:" + *input.TargetGroupArn
 	return nil, nil
 }
 

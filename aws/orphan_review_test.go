@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/cloudformation"
@@ -103,7 +102,7 @@ func TestOrphanReviewDiscoveryReadFailuresPreserveHealthyNative(t *testing.T) {
 				map[string]ec2Client{orphanTestRegion: f.ec2},
 				map[string]elbClient{orphanTestRegion: client},
 				map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, nil,
-				map[string]cfClient{orphanTestRegion: f.cf})
+				map[string]cfClient{orphanTestRegion: f.cf}, nil)
 			if where == "tags" || where == "all_tags" {
 				require.ErrorIs(t, err, readErr)
 				require.Empty(t, stacks, "tag failures cannot emit incomplete Native LB metadata")
@@ -142,7 +141,7 @@ func TestNativeTagReadFailuresNeverEmitPartialCleanup(t *testing.T) {
 					map[string]ec2Client{orphanTestRegion: f.ec2},
 					map[string]elbClient{orphanTestRegion: client},
 					map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, nil,
-					map[string]cfClient{orphanTestRegion: f.cf})
+					map[string]cfClient{orphanTestRegion: f.cf}, nil)
 				assert.ErrorIs(t, err, readErr)
 				assert.Empty(t, stacks, "unknown LB ownership cannot yield a Native stack containing only the readable LB")
 				assertNoMutations(t, f.ch)
@@ -186,19 +185,18 @@ func TestOrphanReviewRejectedTerminatedGroupsKeepLegacyLoadBalancers(t *testing.
 		require.NoError(t, err)
 		require.Len(t, stacks, 2)
 		for _, stack := range stacks {
-			switch stack.Metadata[METADATA_TYPE] {
-			case TYPE_NATIVE:
-				assert.Equal(t, types.Terminated, stack.State)
+			assert.Equal(t, TYPE_NATIVE, stack.Metadata[METADATA_TYPE])
+			switch stack.State {
+			case types.Terminated:
 				assert.Empty(t, stack.Metadata[METADATA_LOAD_BALANCERS])
 				assert.Equal(t, "vol-2", stack.Metadata[METADATA_VOLUMES])
-			case TYPE_NATIVE_LB:
-				assert.Equal(t, types.Unused, stack.State)
+			case types.Unused:
 				assert.Equal(t, "lb-1,lb-2", stack.Metadata[METADATA_LOAD_BALANCERS])
 				for _, key := range []string{METADATA_INSTANCES, METADATA_VOLUMES, METADATA_SECURITY_GROUPS, METADATA_ELASTIC_IPS, METADATA_ALARMS} {
 					assert.Empty(t, stack.Metadata[key])
 				}
 			default:
-				t.Errorf("unexpected stack type: %s", stack.Metadata[METADATA_TYPE])
+				t.Errorf("unexpected stack state: %s", stack.State)
 			}
 		}
 		assertNoMutations(t, f.ch)
@@ -212,7 +210,7 @@ func TestOrphanReviewDiscoveryCloudFormationPhysicalReferenceExcludesOrphan(t *t
 			f.elb.lbs[1].LoadBalancerName = aws.String("orphan-lb-2-name")
 			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("unrelated-cf-stack"), StackName: aws.String("unrelated-cf-stack"), CreationTime: &NOW, StackStatus: aws.String("CREATE_COMPLETE")}}
 			f.cf.resources = []*cloudformation.StackResourceSummary{{PhysicalResourceId: aws.String(physicalID)}}
-			cfStacks, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf})
+			cfStacks, _, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf})
 			require.NoError(t, err)
 			stacks, err := f.discover(cfStacks)
 			require.NoError(t, err)
@@ -224,107 +222,6 @@ func TestOrphanReviewDiscoveryCloudFormationPhysicalReferenceExcludesOrphan(t *t
 			ops := orphanReviewReadOnlyOperations(t, f.ch)
 			assert.Equal(t, 1, orphanReviewOperationCount(ops, "ListStackResources"))
 		})
-	}
-}
-
-func TestOrphanReviewDryRunRevalidatesAndSurfacesReadErrors(t *testing.T) {
-	readErr := errors.New("fresh orphan read denied")
-	cases := []struct {
-		name   string
-		modify func(*orphanFixture)
-	}{
-		{"eligible", nil},
-		{"LB_read_denied", func(f *orphanFixture) { f.elb.listErr = readErr }},
-		{"tags_denied", func(f *orphanFixture) { f.elb.tagsErr = readErr }},
-		{"instances_denied", func(f *orphanFixture) { f.ec2.instancesErr = readErr }},
-		{"CF_inventory_denied", func(f *orphanFixture) { f.cf.err = readErr }},
-		{"CF_resources_denied", func(f *orphanFixture) { f.cf.resourcesErr = readErr }},
-		{"endpoints_denied", func(f *orphanFixture) { f.ec2.endpointsErr = readErr }},
-		{"target_groups_denied", func(f *orphanFixture) { f.elb.groupsErr = readErr }},
-		{"target_health_denied", func(f *orphanFixture) { f.elb.healthErr = readErr }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newOrphanFixture()
-			f.cfg.DryRun = true
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("unrelated-cf-stack")}}
-			if tc.modify != nil {
-				tc.modify(f)
-			}
-			errs := f.delete()
-			if tc.modify == nil {
-				require.Empty(t, errs)
-			} else {
-				require.ErrorIs(t, errors.Join(errs...), readErr)
-			}
-			ops := orphanReviewReadOnlyOperations(t, f.ch)
-			if tc.modify == nil {
-				for _, op := range []string{"DescribeLoadBalancers", "DescribeTags", "DescribeInstances", "DescribeStacks", "ListStackResources", "DescribeEndpointServices", "DescribeTargetGroups", "DescribeTargetHealth"} {
-					assert.Contains(t, ops, op, "dry-run must perform fresh read-only validation")
-				}
-			}
-		})
-	}
-}
-
-func TestOrphanReviewActionEligibilityChangesWarnAndSkip(t *testing.T) {
-	cases := []struct {
-		name   string
-		modify func(*orphanFixture)
-	}{
-		{"owner_changed", func(f *orphanFixture) { f.elb.tags["lb-1"][f.cfg.OwnerLabel] = "new-owner" }},
-		{"group_changed", func(f *orphanFixture) { f.elb.tags["lb-1"][f.cfg.ResourceGroupingLabel] = "other-group" }},
-		{"young_LB", func(f *orphanFixture) { f.elb.lbs[1].CreatedTime = aws.Time(time.Now()) }},
-		{"target_added", func(f *orphanFixture) {
-			f.elb.targets = []*elb.TargetHealthDescription{{Target: &elb.TargetDescription{Id: aws.String("i-live")}}}
-		}},
-		{"ignore_added", func(f *orphanFixture) { f.elb.tags["lb-2"][f.cfg.IgnoreLabel] = "true" }},
-		{"type_changed", func(f *orphanFixture) { f.elb.lbs[0].Type = aws.String("application") }},
-		{"compute_added", func(f *orphanFixture) { f.ec2.instances = []*ec2.Instance{backingInstance(f.cfg, 16, false, false)} }},
-		{"endpoint_added", func(f *orphanFixture) {
-			f.ec2.endpoints = []*ec2.ServiceConfiguration{{NetworkLoadBalancerArns: aws.StringSlice([]string{"lb-1"})}}
-		}},
-		{"CF_owner_added", func(f *orphanFixture) {
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("new-cf-stack"), Tags: []*cloudformation.Tag{{Key: aws.String(f.cfg.ResourceGroupingLabel), Value: aws.String(orphanTestGroup)}}}}
-		}},
-		{"CF_physical_reference_added", func(f *orphanFixture) {
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("unrelated-cf-stack")}}
-			f.cf.resources = []*cloudformation.StackResourceSummary{{PhysicalResourceId: aws.String("lb-2")}}
-		}},
-	}
-	for _, dryRun := range []bool{false, true} {
-		for _, tc := range cases {
-			t.Run(fmt.Sprintf("%s/dry_run=%t", tc.name, dryRun), func(t *testing.T) {
-				f := newOrphanFixture()
-				f.cfg.DryRun = dryRun
-				tc.modify(f)
-				assert.Empty(t, f.delete(), "ordinary eligibility changes are skips, not action failures")
-				assertNoMutations(t, f.ch)
-			})
-		}
-	}
-}
-
-func TestOrphanReviewMalformedActionMetadataStillErrors(t *testing.T) {
-	cases := []struct {
-		name   string
-		modify func(*orphanFixture)
-	}{
-		{"non_LB_metadata", func(f *orphanFixture) { f.stack.Metadata[METADATA_VOLUMES] = "vol-active" }},
-		{"missing_grouping_config", func(f *orphanFixture) { f.cfg.ResourceGroupingLabel = "" }},
-		{"missing_owner_config", func(f *orphanFixture) { f.cfg.OwnerLabel = "" }},
-		{"missing_owner_identity", func(f *orphanFixture) { f.stack.Owner = "" }},
-	}
-	for _, dryRun := range []bool{false, true} {
-		for _, tc := range cases {
-			t.Run(fmt.Sprintf("%s/dry_run=%t", tc.name, dryRun), func(t *testing.T) {
-				f := newOrphanFixture()
-				f.cfg.DryRun = dryRun
-				tc.modify(f)
-				assert.NotEmpty(t, f.delete())
-				assertNoMutations(t, f.ch)
-			})
-		}
 	}
 }
 
@@ -353,7 +250,7 @@ func orphanReviewScalingFixture() (*orphanFixture, []*types.Stack) {
 			arns = append(arns, arn)
 		}
 		stacks = append(stacks, &types.Stack{ID: group, Name: group, Region: orphanTestRegion, Owner: "cloudbreak-qe", State: types.Unused,
-			Metadata: map[string]string{METADATA_TYPE: TYPE_NATIVE_LB, METADATA_LOAD_BALANCERS: strings.Join(arns, ",")}})
+			Metadata: map[string]string{METADATA_TYPE: TYPE_NATIVE, METADATA_LOAD_BALANCERS: strings.Join(arns, ",")}})
 	}
 	for n := 0; n < 20; n++ {
 		f.cf.stacks = append(f.cf.stacks, &cloudformation.Stack{StackId: aws.String(fmt.Sprintf("unrelated-cf-%d", n))})
@@ -361,7 +258,7 @@ func orphanReviewScalingFixture() (*orphanFixture, []*types.Stack) {
 	return f, stacks
 }
 
-func TestOrphanReviewActionSharesRegionalInventories(t *testing.T) {
+func TestOrphanReviewActionDeletesSelectedGroupsWithoutRevalidation(t *testing.T) {
 	f, stacks := orphanReviewScalingFixture()
 	errs := deleteStacks(f.cfg,
 		map[string]cfClient{orphanTestRegion: f.cf}, nil,
@@ -370,9 +267,11 @@ func TestOrphanReviewActionSharesRegionalInventories(t *testing.T) {
 		map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, stacks)
 	require.Empty(t, errs)
 	ops := closeAndCollectOperations(f.ch)
-	assert.Equal(t, 1, orphanReviewOperationCount(ops, "DescribeStacks"))
-	assert.Equal(t, 20, orphanReviewOperationCount(ops, "ListStackResources"), "CF references must be indexed once, not scanned for each of five groups")
-	assert.Equal(t, 1, orphanReviewOperationCount(ops, "DescribeEndpointServices"))
+	assert.Zero(t, orphanReviewOperationCount(ops, "DescribeStacks"), "action does not re-read CloudFormation")
+	assert.Zero(t, orphanReviewOperationCount(ops, "ListStackResources"), "action does not re-read CloudFormation")
+	assert.Zero(t, orphanReviewOperationCount(ops, "DescribeInstances"), "action does not re-read compute")
+	// One listing per group by the common LB delete helper.
+	assert.Equal(t, len(stacks), orphanReviewOperationCount(ops, "DescribeEndpointServices"))
 	var mutations, expected []string
 	for _, op := range ops {
 		for _, prefix := range []string{"Terminate", "WaitUntil", "Modify", "Delete", "Release", "Detach"} {
@@ -386,24 +285,27 @@ func TestOrphanReviewActionSharesRegionalInventories(t *testing.T) {
 		arn := aws.StringValue(lb.LoadBalancerArn)
 		expected = append(expected, "ModifyLoadBalancerAttributes:"+arn, "DeleteLoadBalancer:"+arn)
 	}
-	assert.ElementsMatch(t, expected, mutations, "exactly ten LBs are deleted, with no non-LB mutations")
+	for range stacks {
+		expected = append(expected, "DeleteTargetGroup:tg") // Each group's empty target group, via the common helper.
+	}
+	assert.ElementsMatch(t, expected, mutations, "exactly ten LBs and their empty target groups are deleted, with no other mutations")
 }
 
 func TestOrphanReviewDiscoverySharesRegionalInventories(t *testing.T) {
 	f, _ := orphanReviewScalingFixture()
-	// Discovery may materialize CF stacks; unlike action, it needs full fields.
+	// Discovery may materialize CF stacks, so it needs full fields.
 	for _, stack := range f.cf.stacks {
 		stack.StackName = stack.StackId
 		stack.CreationTime = &NOW
 		stack.StackStatus = aws.String("CREATE_COMPLETE")
 	}
-	cfStacks, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf})
+	cfStacks, _, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf})
 	require.NoError(t, err)
 	stacks, err := f.discover(cfStacks)
 	require.NoError(t, err)
 	require.Len(t, stacks, 5)
 	for _, stack := range stacks {
-		assert.Equal(t, TYPE_NATIVE_LB, stack.Metadata[METADATA_TYPE])
+		assert.Equal(t, TYPE_NATIVE, stack.Metadata[METADATA_TYPE])
 		assert.Len(t, getResourceList(stack.Metadata[METADATA_LOAD_BALANCERS]), 2)
 	}
 	ops := orphanReviewReadOnlyOperations(t, f.ch)

@@ -52,9 +52,14 @@ func TestDeleteNativeStackLoadBalancersOnly(t *testing.T) {
 	assert.Nil(t, err)
 	assert.ElementsMatch(t, []string{
 		"ModifyLoadBalancerAttributes:lb-1",
+		"DescribeVpcEndpointServiceConfigurations",
+		"DeleteVpcEndpointServiceConfigurations:service-id-1",
+		"DescribeTargetGroups:lb-1",
 		"DeleteLoadBalancer:lb-1",
 		"ModifyLoadBalancerAttributes:lb-2",
+		"DescribeTargetGroups:lb-2",
 		"DeleteLoadBalancer:lb-2",
+		"DeleteTargetGroup:tg-1",
 	}, closeAndCollectOperations(operationChannel))
 }
 
@@ -110,8 +115,12 @@ func TestDeleteNativeStackJoinsConcurrentErrors(t *testing.T) {
 	assert.ErrorIs(t, err, errLb2)
 	assert.ElementsMatch(t, []string{
 		"ModifyLoadBalancerAttributes:lb-1",
+		"DescribeVpcEndpointServiceConfigurations",
+		"DeleteVpcEndpointServiceConfigurations:service-id-1",
+		"DescribeTargetGroups:lb-1",
 		"DeleteLoadBalancer:lb-1",
 		"ModifyLoadBalancerAttributes:lb-2",
+		"DescribeTargetGroups:lb-2",
 		"DeleteLoadBalancer:lb-2",
 	}, closeAndCollectOperations(operationChannel))
 }
