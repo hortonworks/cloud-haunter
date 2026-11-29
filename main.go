@@ -88,14 +88,13 @@ func main() {
 		os.Exit(0)
 	}
 
-	op := func() *types.OpType {
-		for i := range operations {
-			if i.String() == *opType {
-				return &i
-			}
+	var op *types.OpType
+	for i := range operations {
+		if i.String() == *opType {
+			op = &i
+			break
 		}
-		return nil
-	}()
+	}
 	if op == nil {
 		panic("Operation is not found.")
 	}
@@ -110,14 +109,13 @@ func main() {
 		}
 	}
 
-	action := func() types.Action {
-		for i := range actions {
-			if i.String() == *actionType {
-				return actions[i]
-			}
+	var action types.Action
+	for t, a := range actions {
+		if t.String() == *actionType {
+			action = a
+			break
 		}
-		return nil
-	}()
+	}
 	if action == nil {
 		panic("Action is not found.")
 	}

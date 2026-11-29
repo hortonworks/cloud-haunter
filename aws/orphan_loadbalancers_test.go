@@ -2,6 +2,7 @@ package aws
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -193,11 +194,11 @@ func newOrphanFixture() *orphanFixture {
 		ec2:   orphanEC2Fake{mockEc2Client: mockEc2Client{operationChannel: ch}},
 		elb:   orphanELBFake{mockElbClient: mockElbClient{operationChannel: ch}, lbs: lbs, tags: tags},
 		cf:    orphanCFFake{mockCfClient: mockCfClient{operationChannel: ch}},
-		stack: &types.Stack{ID: orphanTestGroup, Name: orphanTestGroup, Region: orphanTestRegion, Owner: "cloudbreak-qe", State: types.Unused, Metadata: map[string]string{METADATA_TYPE: TYPE_NATIVE_LB, METADATA_LOAD_BALANCERS: "lb-1,lb-2"}},
+		stack: &types.Stack{ID: orphanTestGroup, Name: orphanTestGroup, Region: orphanTestRegion, Owner: "cloudbreak-qe", State: types.Unused, Metadata: map[string]string{METADATA_TYPE: TYPE_NATIVE, METADATA_LOAD_BALANCERS: "lb-1,lb-2"}},
 	}
 }
 func (f *orphanFixture) discover(cfStacks []*types.Stack) ([]*types.Stack, error) {
-	return getNativeStacks(f.cfg, types.AWS, map[string]ec2Client{orphanTestRegion: f.ec2}, map[string]elbClient{orphanTestRegion: f.elb}, map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, cfStacks, map[string]cfClient{orphanTestRegion: f.cf})
+	return getNativeStacks(f.cfg, types.AWS, map[string]ec2Client{orphanTestRegion: f.ec2}, map[string]elbClient{orphanTestRegion: f.elb}, map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, cfStacks, map[string]cfClient{orphanTestRegion: f.cf}, nil)
 }
 func (f *orphanFixture) delete() []error {
 	return deleteStacks(f.cfg, map[string]cfClient{orphanTestRegion: f.cf}, nil, map[string]ec2Client{orphanTestRegion: f.ec2}, map[string]elbClient{orphanTestRegion: f.elb}, map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}}, []*types.Stack{f.stack})
@@ -256,7 +257,7 @@ func TestGetNativeStacksReconcilesOrphanLoadBalancers(t *testing.T) {
 			require.NoError(t, err)
 			var s *types.Stack
 			for _, candidate := range stacks {
-				if candidate.Metadata[METADATA_TYPE] == TYPE_NATIVE_LB {
+				if candidate.State == types.Unused {
 					s = candidate
 				} else {
 					assert.Equal(t, types.Terminated, candidate.State)
@@ -270,7 +271,7 @@ func TestGetNativeStacksReconcilesOrphanLoadBalancers(t *testing.T) {
 			} else {
 				assert.Len(t, stacks, 1)
 			}
-			assert.Equal(t, TYPE_NATIVE_LB, s.Metadata[METADATA_TYPE])
+			assert.Equal(t, TYPE_NATIVE, s.Metadata[METADATA_TYPE])
 			assert.Equal(t, types.Unused, s.State)
 			assert.Equal(t, orphanTestGroup, s.ID)
 			assert.Equal(t, "cloudbreak-qe", s.Owner)
@@ -290,7 +291,8 @@ func TestGetNativeStacksReconcilesOrphanLoadBalancers(t *testing.T) {
 					mutations = append(mutations, op)
 				}
 			}
-			assert.ElementsMatch(t, []string{"ModifyLoadBalancerAttributes:lb-1", "DeleteLoadBalancer:lb-1", "ModifyLoadBalancerAttributes:lb-2", "DeleteLoadBalancer:lb-2"}, mutations)
+			// Orphan deletion goes through the common helper, so the LBs' empty target group is deleted too.
+			assert.ElementsMatch(t, []string{"ModifyLoadBalancerAttributes:lb-1", "DeleteLoadBalancer:lb-1", "ModifyLoadBalancerAttributes:lb-2", "DeleteLoadBalancer:lb-2", "DeleteTargetGroup:tg"}, mutations)
 		})
 	}
 }
@@ -363,7 +365,8 @@ func TestOrphanLoadBalancerSafeguards(t *testing.T) {
 			if tc.modify != nil {
 				tc.modify(f)
 			}
-			s, err := assembleOrphanLoadBalancerStack(f.cfg, orphanTestRegion, orphanTestGroup, f.elb.lbs, f.elb.tags, f.ec2.instances, tc.cf, f.ec2, f.elb)
+			inventory := &orphanLBInventory{region: orphanTestRegion, cfClient: f.cf, ec2Client: f.ec2, elbClient: f.elb, stacks: tc.cf}
+			s, err := assembleOrphanLoadBalancerStack(f.cfg, orphanTestGroup, f.elb.lbs, f.elb.tags, f.ec2.instances, inventory)
 			assert.NoError(t, err)
 			assert.Nil(t, s)
 			assertNoMutations(t, f.ch)
@@ -378,13 +381,15 @@ func TestOrphanGroupTagMatching(t *testing.T) {
 		name     string
 		first    types.Tags
 		second   types.Tags
+		skipped  bool
 		retained bool
 		ignored  bool
 	}{
-		{name: "single_empty_value", first: types.Tags{label: ""}},
+		{name: "single_empty_value", first: types.Tags{label: ""}, skipped: true},
+		{name: "extra_key_on_one_member", first: types.Tags{label: "yes"}, second: types.Tags{}, skipped: true},
 		{name: "shared_empty_value", first: types.Tags{label: ""}, second: types.Tags{label: ""}, retained: true},
 		{name: "shared_nonempty_value", first: types.Tags{label: "yes"}, second: types.Tags{label: "yes"}, retained: true},
-		{name: "different_values", first: types.Tags{label: "yes"}, second: types.Tags{label: "no"}},
+		{name: "different_values", first: types.Tags{label: "yes"}, second: types.Tags{label: "no"}, retained: true},
 		{name: "single_empty_ignore", first: types.Tags{ignoreLabel: ""}, retained: true, ignored: true},
 		{name: "different_ignore_values", first: types.Tags{ignoreLabel: ""}, second: types.Tags{ignoreLabel: "true"}, retained: true, ignored: true},
 	}
@@ -410,6 +415,11 @@ func TestOrphanGroupTagMatching(t *testing.T) {
 					f.cfg.FilterConfig = &types.FilterConfig{IncludeInstance: include}
 					stacks, err := f.discover(nil)
 					require.NoError(t, err)
+					if tc.skipped {
+						assert.Empty(t, stacks, "members with different tag keys are not grouped")
+						assertNoMutations(t, f.ch)
+						return
+					}
 					require.Len(t, stacks, 1)
 					if tc.retained {
 						assert.Contains(t, stacks[0].Tags, key)
@@ -436,6 +446,23 @@ func TestOrphanGroupTagMatching(t *testing.T) {
 	}
 }
 
+func TestOrphanGroupMembersWithDifferentValues(t *testing.T) {
+	f := newOrphanFixture()
+	for n, arn := range []string{"lb-1", "lb-2"} {
+		f.elb.tags[arn]["Cloudera-Resource-ID"] = fmt.Sprintf("id-%d", n)
+		f.elb.tags[arn][cloudbreakResourceTag] = fmt.Sprintf("name-%d", n)
+		f.elb.tags[arn]["creation-timestamp"] = fmt.Sprintf("%d", n)
+	}
+	stacks, err := f.discover(nil)
+	require.NoError(t, err)
+	require.Len(t, stacks, 1)
+	for _, k := range []string{"Cloudera-Resource-ID", cloudbreakResourceTag, "creation-timestamp"} {
+		assert.Contains(t, stacks[0].Tags, k)
+	}
+	assert.Equal(t, "id-0", stacks[0].Tags["Cloudera-Resource-ID"], "the first member's values are kept")
+	assertNoMutations(t, f.ch)
+}
+
 func TestOrphanGroupIgnoreAndYoungMembers(t *testing.T) {
 	f := newOrphanFixture()
 	f.elb.tags["lb-2"][f.cfg.IgnoreLabel] = "false"
@@ -460,107 +487,69 @@ func TestOrphanGroupIgnoreAndYoungMembers(t *testing.T) {
 	assertNoMutations(t, f.ch)
 }
 
-func TestOrphanLoadBalancerActionRevalidates(t *testing.T) {
-	apiErr := errors.New("read denied")
-	cases := []struct {
-		name   string
-		modify func(*orphanFixture)
-	}{
-		{"owner_changed", func(f *orphanFixture) { f.elb.tags["lb-1"][f.cfg.OwnerLabel] = "other-user" }},
-		{"group_changed", func(f *orphanFixture) { f.elb.tags["lb-1"][f.cfg.ResourceGroupingLabel] = "other-env" }},
-		{"ignore_added", func(f *orphanFixture) { f.elb.tags["lb-2"][f.cfg.IgnoreLabel] = "true" }},
-		{"target_added", func(f *orphanFixture) {
-			f.elb.pages = true
-			f.elb.targets = []*elb.TargetHealthDescription{{Target: &elb.TargetDescription{Id: aws.String("i-live")}}}
-		}},
-		{"compute_added", func(f *orphanFixture) {
-			f.ec2.pages = true
-			f.ec2.instances = []*ec2.Instance{backingInstance(f.cfg, 80, false, true)}
-		}},
-		{"CF_added", func(f *orphanFixture) {
-			f.cf.pages = true
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("owned-cf-stack"), Tags: []*cloudformation.Tag{{Key: aws.String(f.cfg.ResourceGroupingLabel), Value: aws.String(orphanTestGroup)}}}}
-		}},
-		{"CF_physical_reference_without_tags", func(f *orphanFixture) {
-			f.cf.pages = true
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("shared-cf-stack")}}
-			f.cf.resources = []*cloudformation.StackResourceSummary{{PhysicalResourceId: aws.String("lb-2")}}
-		}},
-		{"CF_resources_API_error", func(f *orphanFixture) {
-			f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("shared-cf-stack")}}
-			f.cf.resourcesErr = apiErr
-		}},
-		{"endpoint_added", func(f *orphanFixture) {
-			f.ec2.pages = true
-			f.ec2.endpoints = []*ec2.ServiceConfiguration{{NetworkLoadBalancerArns: aws.StringSlice([]string{"lb-1"})}}
-		}},
-		{"young_LB", func(f *orphanFixture) { recent := time.Now(); f.elb.lbs[0].CreatedTime = &recent }},
-		{"extra_non_LB_metadata", func(f *orphanFixture) { f.stack.Metadata[METADATA_VOLUMES] = "vol-active" }},
-		{"tag_API_error", func(f *orphanFixture) { f.elb.tagsErr = apiErr }},
-		{"EC2_API_error", func(f *orphanFixture) { f.ec2.instancesErr = apiErr }},
-		{"CF_API_error", func(f *orphanFixture) { f.cf.err = apiErr }},
-		{"endpoint_API_error", func(f *orphanFixture) { f.ec2.endpointsErr = apiErr }},
-		{"target_group_API_error", func(f *orphanFixture) { f.elb.groupsErr = apiErr }},
-		{"target_health_API_error", func(f *orphanFixture) { f.elb.healthErr = apiErr }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newOrphanFixture()
-			tc.modify(f)
-			errs := f.delete()
-			if strings.Contains(tc.name, "API_error") || tc.name == "extra_non_LB_metadata" {
-				require.NotEmpty(t, errs)
-			} else {
-				require.Empty(t, errs) // Changed eligibility is a safe skip, not a failed run.
+func TestOrphanLoadBalancerDeleteStacks(t *testing.T) {
+	t.Run("deletes_load_balancers_and_target_groups_via_native_delete", func(t *testing.T) {
+		f := newOrphanFixture()
+		require.Empty(t, f.delete())
+		ops := closeAndCollectOperations(f.ch)
+		lastLbDelete, tgDeletes := -1, []int{}
+		for n, op := range ops {
+			switch {
+			case strings.HasPrefix(op, "DeleteLoadBalancer:"):
+				lastLbDelete = n
+			case op == "DeleteTargetGroup:tg":
+				tgDeletes = append(tgDeletes, n)
 			}
-			assertNoMutations(t, f.ch)
-		})
-	}
+			assert.False(t, strings.HasPrefix(op, "TerminateInstances"), "unexpected instance termination: %s", op)
+			assert.False(t, strings.HasPrefix(op, "DeleteAlarms"), "unexpected alarm deletion: %s", op)
+		}
+		assert.Contains(t, ops, "DeleteLoadBalancer:lb-1")
+		assert.Contains(t, ops, "DeleteLoadBalancer:lb-2")
+		require.Len(t, tgDeletes, 1, "the empty target group shared by the orphan LBs is deleted exactly once")
+		assert.Greater(t, tgDeletes[0], lastLbDelete, "target groups are deleted after their load balancers")
+		assert.Contains(t, ops, "DescribeTargetGroups")
+	})
 	t.Run("dry_run", func(t *testing.T) {
 		f := newOrphanFixture()
 		f.cfg.DryRun = true
 		assert.Empty(t, f.delete())
-		assertNoMutations(t, f.ch)
+		assert.Empty(t, closeAndCollectOperations(f.ch), "dry-run makes no cloud calls for orphan LB stacks")
 	})
-	t.Run("already_deleted", func(t *testing.T) {
+	t.Run("no_load_balancers", func(t *testing.T) {
 		f := newOrphanFixture()
-		f.elb.lbs = nil
+		delete(f.stack.Metadata, METADATA_LOAD_BALANCERS)
 		assert.Empty(t, f.delete())
-		assertNoMutations(t, f.ch)
-	})
-	t.Run("partially_deleted_group", func(t *testing.T) {
-		f := newOrphanFixture()
-		f.elb.lbs = f.elb.lbs[1:]
-		assert.Empty(t, f.delete())
-		ops := closeAndCollectOperations(f.ch)
-		assert.Contains(t, ops, "DeleteLoadBalancer:lb-2")
-		assert.NotContains(t, ops, "DeleteLoadBalancer:lb-1")
-		assert.NotContains(t, ops, "ModifyLoadBalancerAttributes:lb-1")
-	})
-	t.Run("pagination", func(t *testing.T) {
-		f := newOrphanFixture()
-		f.ec2.pages = true
-		f.elb.pages = true
-		f.cf.pages = true
-		f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("unrelated-cf-stack")}}
-		assert.Empty(t, f.delete())
-		ops := closeAndCollectOperations(f.ch)
-		assert.Contains(t, ops, "ListStackResources")
-		assert.Contains(t, ops, "DeleteLoadBalancer:lb-1")
-		assert.Contains(t, ops, "DeleteLoadBalancer:lb-2")
+		assert.Empty(t, closeAndCollectOperations(f.ch))
 	})
 }
 
-func TestCFInventoryErrorsCannotProducePartialStacks(t *testing.T) {
+func TestCFInventoryErrorsReturnPartialStacks(t *testing.T) {
 	f := newOrphanFixture()
 	failure := errors.New("CF inventory denied")
 	bad := f.cf
 	bad.err = failure
 	f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("cf-ok"), StackName: aws.String("cf-ok"), CreationTime: &NOW, StackStatus: aws.String("CREATE_COMPLETE")}}
-	stacks, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf, "eu-central-1": bad})
+	stacks, failed, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf, "eu-central-1": bad})
 	assert.ErrorIs(t, err, failure)
-	assert.Empty(t, stacks)
+	require.Len(t, stacks, 1, "healthy regions are still listed")
+	assert.Equal(t, "cf-ok", stacks[0].ID)
+	assert.Equal(t, map[string]bool{"eu-central-1": true}, failed)
 	assertNoMutations(t, f.ch)
+}
+
+func TestNativeStacksSkipRegionsWithFailedCFInventory(t *testing.T) {
+	const failedRegion = "eu-central-1"
+	f, other := newOrphanFixture(), newOrphanFixture()
+	stacks, err := getNativeStacks(f.cfg, types.AWS,
+		map[string]ec2Client{orphanTestRegion: f.ec2, failedRegion: other.ec2},
+		map[string]elbClient{orphanTestRegion: f.elb, failedRegion: other.elb},
+		map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}, failedRegion: mockCwClient{operationChannel: other.ch}},
+		nil, map[string]cfClient{orphanTestRegion: f.cf, failedRegion: other.cf}, map[string]bool{failedRegion: true})
+	require.NoError(t, err, "the CF error is reported by getCFStacks")
+	require.Len(t, stacks, 1, "only the region with complete CF inventory yields stacks, including orphan LB stacks")
+	assert.Equal(t, orphanTestRegion, stacks[0].Region)
+	assertNoMutations(t, f.ch)
+	assert.Empty(t, closeAndCollectOperations(other.ch), "a region without CF inventory is not inspected at all")
 }
 
 func TestElbTagsHandleMissingValues(t *testing.T) {
@@ -593,20 +582,27 @@ func TestNativeStackListingFailsClosed(t *testing.T) {
 			case "health":
 				f.elb.healthErr = apiErr
 			}
-			var stacks []*types.Stack
-			var err error
+			// A second, healthy region must still return its stacks.
+			const goodRegion = "eu-central-1"
+			good := newOrphanFixture()
+			var cw cloudWatchClient = mockCwClient{operationChannel: f.ch}
 			if where == "alarms" {
-				stacks, err = getNativeStacks(f.cfg, types.AWS, map[string]ec2Client{orphanTestRegion: f.ec2}, map[string]elbClient{orphanTestRegion: f.elb}, map[string]cloudWatchClient{orphanTestRegion: failingOrphanCW{mockCwClient: mockCwClient{operationChannel: f.ch}, err: apiErr}}, nil)
-			} else {
-				stacks, err = f.discover(nil)
+				cw = failingOrphanCW{mockCwClient: mockCwClient{operationChannel: f.ch}, err: apiErr}
 			}
+			stacks, err := getNativeStacks(f.cfg, types.AWS,
+				map[string]ec2Client{orphanTestRegion: f.ec2, goodRegion: good.ec2},
+				map[string]elbClient{orphanTestRegion: f.elb, goodRegion: good.elb},
+				map[string]cloudWatchClient{orphanTestRegion: cw, goodRegion: mockCwClient{operationChannel: good.ch}},
+				nil, map[string]cfClient{orphanTestRegion: f.cf, goodRegion: good.cf}, nil)
 			if where == "endpoint" || where == "groups" || where == "health" {
 				assert.NoError(t, err) // Optional orphan checks do not abort established cleanup.
 			} else {
 				assert.ErrorIs(t, err, apiErr)
 			}
-			assert.Empty(t, stacks)
+			require.Len(t, stacks, 1, "the failing region yields no stacks, the healthy one does")
+			assert.Equal(t, goodRegion, stacks[0].Region)
 			assertNoMutations(t, f.ch)
+			assertNoMutations(t, good.ch)
 		})
 	}
 }

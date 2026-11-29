@@ -16,10 +16,13 @@ func collect(providers map[types.CloudType]func() types.CloudProvider, clouds []
 		go func(cloud types.CloudType) {
 			defer wg.Done()
 
-			if items, err := getter(providers[cloud]()); err != nil {
-				errChan <- err
-			} else {
+			// Providers may return partial results along with an error.
+			items, err := getter(providers[cloud]())
+			if len(items) > 0 || err == nil {
 				itemsChan <- items
+			}
+			if err != nil {
+				errChan <- err
 			}
 		}(c)
 	}
@@ -69,10 +72,7 @@ func collectInstances(providers map[types.CloudType]func() types.CloudProvider, 
 func collectStacks(providers map[types.CloudType]func() types.CloudProvider, clouds []types.CloudType) (chan []types.CloudItem, chan error) {
 	return collect(providers, clouds, func(provider types.CloudProvider) ([]types.CloudItem, error) {
 		stacks, err := provider.GetStacks()
-		if err != nil {
-			return nil, err
-		}
-		return convertStacksToCloudItems(stacks), nil
+		return convertStacksToCloudItems(stacks), err
 	})
 }
 

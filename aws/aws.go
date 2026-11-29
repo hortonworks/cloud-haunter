@@ -36,11 +36,10 @@ import (
 )
 
 const (
-	TYPE_NATIVE    = "Native"
-	TYPE_NATIVE_LB = "NativeLoadBalancers"
-	TYPE_CF        = "CloudFormation"
-	CF_TAG         = "aws:cloudformation:stack-id"
-	MAX_RETRIES    = 5
+	TYPE_NATIVE = "Native"
+	TYPE_CF     = "CloudFormation"
+	CF_TAG      = "aws:cloudformation:stack-id"
+	MAX_RETRIES = 5
 
 	METADATA_TYPE            = "type"
 	METADATA_LOAD_BALANCERS  = "loadBalancers"
@@ -224,19 +223,14 @@ func (p awsProvider) GetInstances() ([]*types.Instance, error) {
 func (p awsProvider) GetStacks() ([]*types.Stack, error) {
 	log.Debug("[AWS] Fetching CloudFormation stacks")
 	cfClients := p.getCFClientsByRegion()
-	cfStacks, cfError := getCFStacks(p.cfg, p.GetCloudType(), cfClients)
-	if cfError != nil {
-		return nil, cfError
-	}
+	cfStacks, failedCFRegions, cfError := getCFStacks(p.cfg, p.GetCloudType(), cfClients)
 	log.Debug("[AWS] Fetching native stacks")
 	elbClients := p.getElbClientsByRegion()
 	ec2Clients, _ := p.getEc2AndCTClientsByRegion()
 	cloudWatchClients := p.getCloudWatchClientsByRegion()
-	nativeStacks, nativeError := getNativeStacks(p.cfg, p.GetCloudType(), ec2Clients, elbClients, cloudWatchClients, cfStacks, cfClients)
-	if nativeError != nil {
-		return nil, nativeError
-	}
-	return append(cfStacks, nativeStacks...), nil
+	nativeStacks, nativeError := getNativeStacks(p.cfg, p.GetCloudType(), ec2Clients, elbClients, cloudWatchClients, cfStacks, cfClients, failedCFRegions)
+	// Partial results: stacks from healthy regions are returned along with the errors.
+	return append(cfStacks, nativeStacks...), errors.Join(cfError, nativeError)
 }
 
 func (p awsProvider) GetResources() ([]*types.Resource, error) {
@@ -619,39 +613,19 @@ func deleteLoadBalancers(cfg *config.Config, elbClients map[string]elbClient, ec
 	for r, lb := range regionLoadBalancers {
 		go func(region string, elbClient elbClient, ec2Client ec2Client, loadBalancers []*types.Resource) {
 			defer wg.Done()
-			for _, loadBalancer := range loadBalancers {
-				if cfg.DryRun {
-					log.Infof("[AWS] Dry-run set, load balancer not deleted: %s in region: %s", loadBalancer.Name, region)
-				} else {
-					elbExists, elbExistsErr := disableElbDeleteProtection(elbClient, "N/A", loadBalancer.ID, region)
-					if elbExistsErr != nil {
-						errChan <- elbExistsErr
-					} else if elbExists {
-						log.Infof("[AWS] Deleting endpoint services of load balancer: %s in region: %s", loadBalancer.ID, region)
-						endpointServices, err := ec2Client.DescribeVpcEndpointServiceConfigurations(&ec2.DescribeVpcEndpointServiceConfigurationsInput{})
-						if err != nil {
-							log.Errorf("[AWS] Failed to list endpoint services of load balancer: %s, err: %s", loadBalancer.ID, err)
-							errChan <- err
-						}
-						for _, endpointService := range endpointServices.ServiceConfigurations {
-							if containsID(endpointService.NetworkLoadBalancerArns, &loadBalancer.ID) {
-								_, err = ec2Client.DeleteVpcEndpointServiceConfigurations(&ec2.DeleteVpcEndpointServiceConfigurationsInput{
-									ServiceIds: []*string{endpointService.ServiceId},
-								})
-								if err != nil {
-									log.Errorf("[AWS] Failed to delete endpoint service: %s, err: %s", *endpointService.ServiceId, err)
-									errChan <- err
-								}
-							}
-						}
-						deleteErr := deleteLoadBalancer(elbClient, "N/A", loadBalancer.ID, region)
-						if deleteErr != nil {
-							errChan <- deleteErr
-						} else {
-							log.Infof("[AWS] Deleting load balancer: %s, region: %s", loadBalancer.ID, region)
-						}
-					}
+			if cfg.DryRun {
+				for _, loadBalancer := range loadBalancers {
+					log.Infof("[AWS] Dry-run set, load balancer and its target groups not deleted: %s in region: %s", loadBalancer.Name, region)
 				}
+				return
+			}
+			lbArns := make([]string, 0, len(loadBalancers))
+			for _, loadBalancer := range loadBalancers {
+				lbArns = append(lbArns, loadBalancer.ID)
+			}
+			_, errs := deleteLoadBalancersWithDependencies(elbClient, ec2Client, "N/A", region, lbArns)
+			for _, err := range errs {
+				errChan <- err
 			}
 		}(r, elbClients[r], ec2Clients[r], lb)
 	}
@@ -851,18 +825,13 @@ func deleteStacks(cfg *config.Config, cfClients map[string]cfClient, rdsClients 
 	errChan := make(chan error)
 
 	for r, stacks := range regionStacks {
-		inventory := &orphanLBInventory{region: r, cfClient: cfClients[r], ec2Client: ec2Clients[r]}
 		wg.Add(len(stacks))
 
 		for _, s := range stacks {
 			go func(cfClient cfClient, rdsClient rdsClient, ec2Client ec2Client, elbClient elbClient, cloudWatchClient cloudWatchClient, region string, stack *types.Stack) {
 				defer wg.Done()
 
-				if stack.Metadata[METADATA_TYPE] == TYPE_NATIVE_LB {
-					if err := deleteOrphanLoadBalancerStack(cfg, cfClient, ec2Client, elbClient, cloudWatchClient, region, stack, inventory); err != nil {
-						errChan <- err
-					}
-				} else if cfg.DryRun {
+				if cfg.DryRun {
 					log.Infof("[AWS] Dry-run set, stack is not deleted: %s, region: %s", stack.Name, region)
 				} else {
 					switch stack.Metadata[METADATA_TYPE] {
@@ -957,23 +926,13 @@ func deleteNativeStack(ec2Client ec2Client, elbClient elbClient, cloudWatchClien
 	}
 
 	loadBalancers := getResourceList(stack.Metadata[METADATA_LOAD_BALANCERS])
-	wg.Add(len(loadBalancers))
 
-	for _, lb := range loadBalancers {
-		go func(loadBalancerArn string) {
-			defer wg.Done()
-
-			elbExists, err := disableElbDeleteProtection(elbClient, stack.ID, loadBalancerArn, region)
-			if err != nil {
-				errChan <- err
-			} else if elbExists {
-				err := deleteLoadBalancer(elbClient, stack.ID, loadBalancerArn, region)
-				if err != nil {
-					errChan <- err
-				}
-			}
-		}(lb)
-	}
+	wg.Go(func() {
+		_, errs := deleteLoadBalancersWithDependencies(elbClient, ec2Client, stack.ID, region, loadBalancers)
+		for _, err := range errs {
+			errChan <- err
+		}
+	})
 
 	elasticIps := getResourceList(stack.Metadata[METADATA_ELASTIC_IPS])
 	wg.Add(len(elasticIps))
@@ -1056,13 +1015,11 @@ func deleteCfStack(cfClient cfClient, rdsClient rdsClient, ec2Client ec2Client, 
 			resourceErr = deleteVpcWithDependencies(ec2Client, stack.Name, *stackResource.PhysicalResourceId, region)
 		case "AWS::ElasticLoadBalancingV2::LoadBalancer":
 			if *stackResource.ResourceStatus != cloudformation.ResourceStatusDeleteComplete {
-				var elbExists bool
-				elbExists, resourceErr = disableElbDeleteProtection(elbClient, stack.Name, *stackResource.PhysicalResourceId, region)
-				if !elbExists {
+				notFound, errs := deleteLoadBalancersWithDependencies(elbClient, ec2Client, stack.Name, region, []string{*stackResource.PhysicalResourceId})
+				if len(notFound) > 0 {
 					retainResources = append(retainResources, stackResource.LogicalResourceId)
-				} else if resourceErr == nil {
-					resourceErr = deleteLoadBalancer(elbClient, stack.Name, *stackResource.PhysicalResourceId, region)
 				}
+				resourceErr = errors.Join(errs...)
 			}
 		}
 
@@ -1412,6 +1369,166 @@ func deleteLoadBalancer(elbClient elbClient, stackName string, elbArn string, re
 	if err != nil {
 		log.Errorf("[AWS] Failed to delete load balancer: %s in stack: %s, err: %s", elbArn, stackName, err)
 	}
+	return err
+}
+
+// deleteLoadBalancersWithDependencies is the single place that deletes load balancers of a region together with
+// everything they depend on. For each load balancer it disables deletion protection, removes the VPC endpoint services
+// using it and deletes the load balancer; afterwards the target groups of the deleted load balancers are
+// deleted, except those still attached to a load balancer outside of this set.
+// Returns the ARNs of load balancers that no longer exist and the errors encountered.
+func deleteLoadBalancersWithDependencies(elbClient elbClient, ec2Client ec2Client, stackName string, region string, lbArns []string) (notFound []string, errs []error) {
+	deletedLbArns := map[string]bool{}
+	targetGroupsToDelete := map[string]*elb.TargetGroup{}
+	var endpointServices map[string][]*string
+	endpointServicesListed := false
+	for _, lbArn := range lbArns {
+		elbExists, err := disableElbDeleteProtection(elbClient, stackName, lbArn, region)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !elbExists {
+			notFound = append(notFound, lbArn)
+			continue
+		}
+		if !endpointServicesListed {
+			endpointServicesListed = true
+			if endpointServices, err = listEndpointServicesByLoadBalancer(ec2Client); err != nil {
+				log.Errorf("[AWS] Failed to list endpoint services in region: %s, stack: %s, err: %s", region, stackName, err)
+				errs = append(errs, err)
+			}
+		}
+		errs = append(errs, deleteEndpointServices(ec2Client, stackName, lbArn, region, endpointServices[lbArn])...)
+		targetGroups, tgErr := getTargetGroupsOfLoadBalancer(elbClient, lbArn, region)
+		if tgErr != nil {
+			log.Errorf("[AWS] Failed to list target groups of load balancer: %s in region: %s, err: %s", lbArn, region, tgErr)
+			errs = append(errs, tgErr)
+		}
+		if err := deleteLoadBalancer(elbClient, stackName, lbArn, region); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		deletedLbArns[lbArn] = true
+		for _, targetGroup := range targetGroups {
+			targetGroupsToDelete[aws.StringValue(targetGroup.TargetGroupArn)] = targetGroup
+		}
+	}
+	for targetGroupArn, targetGroup := range targetGroupsToDelete {
+		if sharedLbArn := findSurvivingLoadBalancer(targetGroup.LoadBalancerArns, deletedLbArns); sharedLbArn != "" {
+			log.Infof("[AWS] Skipping deletion of target group: %s in region: %s, it is still attached to load balancer: %s", targetGroupArn, region, sharedLbArn)
+			continue
+		}
+		if err := deleteTargetGroup(elbClient, targetGroupArn, region); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return notFound, errs
+}
+
+// listEndpointServicesByLoadBalancer returns the IDs of the VPC endpoint services of the region keyed by the ARNs of
+// the network load balancers they use.
+func listEndpointServicesByLoadBalancer(ec2Client ec2Client) (map[string][]*string, error) {
+	servicesByLb := map[string][]*string{}
+	input := &ec2.DescribeVpcEndpointServiceConfigurationsInput{}
+	for {
+		out, err := ec2Client.DescribeVpcEndpointServiceConfigurations(input)
+		if err != nil {
+			return nil, err
+		}
+		for _, endpointService := range out.ServiceConfigurations {
+			for _, lbArn := range endpointService.NetworkLoadBalancerArns {
+				arn := aws.StringValue(lbArn)
+				servicesByLb[arn] = append(servicesByLb[arn], endpointService.ServiceId)
+			}
+		}
+		if token := aws.StringValue(out.NextToken); token != "" {
+			input.SetNextToken(token)
+		} else {
+			break
+		}
+	}
+	return servicesByLb, nil
+}
+
+// deleteEndpointServices deletes the given VPC endpoint services of a load balancer.
+func deleteEndpointServices(ec2Client ec2Client, stackName, lbArn, region string, serviceIDs []*string) []error {
+	var errs []error
+	for _, serviceID := range serviceIDs {
+		log.Infof("[AWS] Deleting endpoint service: %s of load balancer: %s in stack: %s, region: %s", aws.StringValue(serviceID), lbArn, stackName, region)
+		_, err := ec2Client.DeleteVpcEndpointServiceConfigurations(&ec2.DeleteVpcEndpointServiceConfigurationsInput{
+			ServiceIds: []*string{serviceID},
+		})
+		if err != nil {
+			log.Errorf("[AWS] Failed to delete endpoint service: %s of load balancer: %s in stack: %s, err: %s", aws.StringValue(serviceID), lbArn, stackName, err)
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// targetGroupDeleteRetryDelay is the base delay between target group deletion attempts, multiplied by the attempt number.
+var targetGroupDeleteRetryDelay = 2 * time.Second
+
+const targetGroupDeleteMaxAttempts = 5
+
+func getTargetGroupsOfLoadBalancer(elbClient elbClient, elbArn string, region string) ([]*elb.TargetGroup, error) {
+	log.Debugf("[AWS] Fetching target groups of load balancer: %s in region: %s", elbArn, region)
+	input := &elb.DescribeTargetGroupsInput{
+		LoadBalancerArn: aws.String(elbArn),
+	}
+	var targetGroups []*elb.TargetGroup
+	for {
+		out, err := elbClient.DescribeTargetGroups(input)
+		if err != nil {
+			return nil, err
+		}
+		targetGroups = append(targetGroups, out.TargetGroups...)
+		if token := aws.StringValue(out.NextMarker); token != "" {
+			input.SetMarker(token)
+		} else {
+			break
+		}
+	}
+	return targetGroups, nil
+}
+
+// findSurvivingLoadBalancer returns the first load balancer ARN that is not being deleted, or empty string if none.
+func findSurvivingLoadBalancer(lbArns []*string, deletedLbArns map[string]bool) string {
+	for _, lbArn := range lbArns {
+		if arn := aws.StringValue(lbArn); !deletedLbArns[arn] {
+			return arn
+		}
+	}
+	return ""
+}
+
+func deleteTargetGroup(elbClient elbClient, targetGroupArn string, region string) error {
+	log.Infof("[AWS] Deleting target group: %s, region: %s", targetGroupArn, region)
+
+	var err error
+	for attempt := 1; attempt <= targetGroupDeleteMaxAttempts; attempt++ {
+		_, err = elbClient.DeleteTargetGroup(&elb.DeleteTargetGroupInput{
+			TargetGroupArn: aws.String(targetGroupArn),
+		})
+		if err == nil {
+			return nil
+		}
+		awsErr, ok := err.(awserr.Error)
+		if !ok {
+			break
+		}
+		if awsErr.Code() == elb.ErrCodeTargetGroupNotFoundException {
+			log.Infof("[AWS] Target group: %s in region: %s is already deleted", targetGroupArn, region)
+			return nil
+		}
+		if awsErr.Code() != elb.ErrCodeResourceInUseException || attempt == targetGroupDeleteMaxAttempts {
+			break
+		}
+		log.Debugf("[AWS] Target group: %s in region: %s is still in use, retrying (attempt %d/%d)", targetGroupArn, region, attempt, targetGroupDeleteMaxAttempts)
+		time.Sleep(targetGroupDeleteRetryDelay * time.Duration(attempt))
+	}
+	log.Errorf("[AWS] Failed to delete target group: %s in region: %s, err: %s", targetGroupArn, region, err)
 	return err
 }
 
@@ -1790,6 +1907,7 @@ type elbClient interface {
 	DescribeTargetHealth(input *elb.DescribeTargetHealthInput) (*elb.DescribeTargetHealthOutput, error)
 	DeleteLoadBalancer(input *elb.DeleteLoadBalancerInput) (*elb.DeleteLoadBalancerOutput, error)
 	ModifyLoadBalancerAttributes(input *elb.ModifyLoadBalancerAttributesInput) (*elb.ModifyLoadBalancerAttributesOutput, error)
+	DeleteTargetGroup(input *elb.DeleteTargetGroupInput) (*elb.DeleteTargetGroupOutput, error)
 }
 
 type cloudWatchClient interface {
@@ -1858,9 +1976,14 @@ func getInstances(cfg *config.Config, cloudType types.CloudType, ec2Clients map[
 	return instances, nil
 }
 
-func getCFStacks(cfg *config.Config, cloudType types.CloudType, cfClients map[string]cfClient) ([]*types.Stack, error) {
+// getCFStacks returns the stacks of successful regions, the regions whose listing failed and their errors.
+func getCFStacks(cfg *config.Config, cloudType types.CloudType, cfClients map[string]cfClient) ([]*types.Stack, map[string]bool, error) {
+	type regionErr struct {
+		region string
+		err    error
+	}
 	cfChan := make(chan *types.Stack, 5)
-	errChan := make(chan error, len(cfClients))
+	errChan := make(chan regionErr, len(cfClients))
 	wg := sync.WaitGroup{}
 	wg.Add(len(cfClients))
 
@@ -1878,7 +2001,7 @@ func getCFStacks(cfg *config.Config, cloudType types.CloudType, cfClients map[st
 				stackResult, e := cfClient.DescribeStacks(request)
 				if e != nil {
 					log.Errorf("[AWS] Failed to fetch the CloudFormation stacks in region: %s, err: %s", region, e)
-					errChan <- e
+					errChan <- regionErr{region, e}
 					return
 				}
 				log.Debugf("[AWS] Processing stacks (%d) in region: %s: [%s]", len(stackResult.Stacks), region, stackResult.Stacks)
@@ -1906,16 +2029,15 @@ func getCFStacks(cfg *config.Config, cloudType types.CloudType, cfClients map[st
 		stacks = append(stacks, stack)
 	}
 	var errs []error
-	for err := range errChan {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+	failedRegions := map[string]bool{}
+	for re := range errChan {
+		failedRegions[re.region] = true
+		errs = append(errs, re.err)
 	}
 	sort.Slice(stacks, func(p, q int) bool {
 		return stacks[p].Created.After(stacks[q].Created)
 	})
-	return stacks, nil
+	return stacks, failedRegions, errors.Join(errs...)
 }
 
 type AwsNativeStack struct {
@@ -1934,7 +2056,7 @@ type AwsNativeStack struct {
 	Tags           types.Tags
 }
 
-func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients map[string]ec2Client, elbClients map[string]elbClient, cloudWatchClients map[string]cloudWatchClient, cfStacks []*types.Stack, cfClients ...map[string]cfClient) ([]*types.Stack, error) {
+func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients map[string]ec2Client, elbClients map[string]elbClient, cloudWatchClients map[string]cloudWatchClient, cfStacks []*types.Stack, cfClients map[string]cfClient, failedCFRegions map[string]bool) ([]*types.Stack, error) {
 	stackChan := make(chan AwsNativeStack, 5)
 	errChan := make(chan error, len(ec2Clients)) // One failure at most per region.
 	wg := sync.WaitGroup{}
@@ -1944,14 +2066,17 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 		log.Debugf("[AWS] Fetching resources and assembling native stacks from region: %s", r)
 		go func(region string, ec2Client ec2Client, elbClient elbClient, cloudWatchClient cloudWatchClient) {
 			defer wg.Done()
+			// Without the full CF inventory, CF ownership is unknown and orphan LB detection is unsafe.
+			// The CF error is already reported, so the region is just skipped.
+			if failedCFRegions[region] {
+				log.Warnf("[AWS] Skipping native stack assembly in region %s, as its CloudFormation stacks could not be listed", region)
+				return
+			}
 
 			elbRequest := &elb.DescribeLoadBalancersInput{}
 			loadBalancersByGroup := map[string][]*elb.LoadBalancer{}
 			loadBalancerTags := map[string]types.Tags{}
-			inventory := &orphanLBInventory{region: region, ec2Client: ec2Client, seeded: true, stacks: cfStacks}
-			if len(cfClients) > 0 {
-				inventory.cfClient = cfClients[0][region]
-			}
+			inventory := &orphanLBInventory{region: region, cfClient: cfClients[region], ec2Client: ec2Client, elbClient: elbClient, stacks: cfStacks}
 			for {
 				loadBalancersOutput, err := elbClient.DescribeLoadBalancers(elbRequest)
 				if err != nil {
@@ -2080,7 +2205,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 				}
 			}
 			nativeStacks := map[string]*AwsNativeStack{}
-			orphanStacks := []*AwsNativeStack{}
+			var orphanStacks []*AwsNativeStack
 			for _, awsInstance := range awsInstances {
 				instance := newInstance(cfg, cloudType, awsInstance)
 				if _, ok := instance.Tags[CF_TAG]; ok {
@@ -2089,7 +2214,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 				}
 				group, ok := instance.Tags[cfg.ResourceGroupingLabel]
 				if !ok {
-					log.Warnf("[AWS] Failed to find stack for instance %s with grouping tag %s in region %s", instance.ID, cfg.ResourceGroupingLabel, region)
+					log.Debugf("[AWS] Failed to find stack for instance %s with grouping tag %s in region %s", instance.ID, cfg.ResourceGroupingLabel, region)
 					continue
 				}
 
@@ -2174,14 +2299,25 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 			log.Debugf("[AWS] CF stack groups in region %s: %s", region, strings.Join(cfStackGroups, ","))
 
 			for group, lbs := range loadBalancersByGroup {
-				orphan, err := assembleOrphanLoadBalancerStack(cfg, region, group, lbs, loadBalancerTags, awsInstances, cfStacks, ec2Client, elbClient, inventory)
+				native := nativeStacks[group]
+				if native != nil && native.State != types.Terminated {
+					// LBs of existing native stacks retain legacy Native cleanup.
+					for _, lb := range lbs {
+						native.LoadBalancers = append(native.LoadBalancers, aws.StringValue(lb.LoadBalancerArn))
+					}
+					delete(loadBalancersByGroup, group)
+					continue
+				}
+				// Terminated stacks still go through assembly: terminated instance records linger for ~1h,
+				// and longrunning filters out Terminated stacks, so their LBs would otherwise never be cleaned.
+				orphan, err := assembleOrphanLoadBalancerStack(cfg, group, lbs, loadBalancerTags, awsInstances, inventory)
 				if err != nil {
 					log.Warnf("[AWS] Skipping unverifiable orphan LB group %s in region %s: %s", group, region, err)
 				}
 				if orphan != nil {
 					orphanStacks = append(orphanStacks, orphan)
 					delete(loadBalancersByGroup, group)
-				} else if native := nativeStacks[group]; native != nil {
+				} else if native != nil {
 					// Rejected or unverifiable candidates retain legacy Native cleanup.
 					for _, lb := range lbs {
 						native.LoadBalancers = append(native.LoadBalancers, aws.StringValue(lb.LoadBalancerArn))
@@ -2197,7 +2333,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						for _, lb := range loadBalancers {
 							lbNames = append(lbNames, *lb.LoadBalancerName)
 						}
-						log.Warnf("[AWS] Loadbalancers %s with group %s does not have a stack in region %s", strings.Join(lbNames, ","), group, region)
+						log.Debugf("[AWS] Loadbalancers %s with group %s does not have a stack in region %s", strings.Join(lbNames, ","), group, region)
 					}
 				}
 			}
@@ -2209,7 +2345,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						for _, ip := range ips {
 							ipAddresses = append(ipAddresses, *ip.PublicIp)
 						}
-						log.Warnf("[AWS] Elastic IPs %s with group %s does not have a stack in region %s", strings.Join(ipAddresses, ","), group, region)
+						log.Debugf("[AWS] Elastic IPs %s with group %s does not have a stack in region %s", strings.Join(ipAddresses, ","), group, region)
 					}
 				}
 			}
@@ -2221,7 +2357,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 						for _, sg := range securityGroups {
 							securityGroupIds = append(securityGroupIds, *sg.GroupId)
 						}
-						log.Warnf("[AWS] Security groups %s with group %s does not have a stack in region %s", strings.Join(securityGroupIds, ","), group, region)
+						log.Debugf("[AWS] Security groups %s with group %s does not have a stack in region %s", strings.Join(securityGroupIds, ","), group, region)
 					}
 				}
 			}
@@ -2267,10 +2403,7 @@ func getNativeStacks(cfg *config.Config, cloudType types.CloudType, ec2Clients m
 	for err := range errChan {
 		errs = append(errs, err)
 	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return stacks, nil
+	return stacks, errors.Join(errs...)
 }
 
 func getImages(cloudType types.CloudType, ec2Clients map[string]ec2Client) ([]*types.Image, error) {
@@ -2936,6 +3069,10 @@ func getInstanceState(instance *ec2.Instance) types.State {
 	default:
 		return types.Unknown
 	}
+}
+
+func isTerminatedInstance(i *ec2.Instance) bool {
+	return i.State != nil && (aws.StringValue(i.State.Name) == ec2.InstanceStateNameTerminated || aws.Int64Value(i.State.Code)&0xff == 48)
 }
 
 func getCFState(stack *cloudformation.Stack) types.State {
