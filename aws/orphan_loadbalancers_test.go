@@ -531,10 +531,61 @@ func TestCFInventoryErrorsReturnPartialStacks(t *testing.T) {
 	f.cf.stacks = []*cloudformation.Stack{{StackId: aws.String("cf-ok"), StackName: aws.String("cf-ok"), CreationTime: &NOW, StackStatus: aws.String("CREATE_COMPLETE")}}
 	stacks, failed, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: f.cf, "eu-central-1": bad})
 	assert.ErrorIs(t, err, failure)
+	assert.ErrorIs(t, err, types.ErrPartialResult, "the healthy region was listed completely")
 	require.Len(t, stacks, 1, "healthy regions are still listed")
 	assert.Equal(t, "cf-ok", stacks[0].ID)
 	assert.Equal(t, map[string]bool{"eu-central-1": true}, failed)
 	assertNoMutations(t, f.ch)
+}
+
+func TestCFInventoryErrorsInEveryRegionAreNotPartial(t *testing.T) {
+	f := newOrphanFixture()
+	failure := errors.New("CF inventory denied")
+	bad := f.cf
+	bad.err = failure
+	stacks, failed, err := getCFStacks(f.cfg, types.AWS, map[string]cfClient{orphanTestRegion: bad, "eu-central-1": bad})
+	assert.ErrorIs(t, err, failure)
+	assert.NotErrorIs(t, err, types.ErrPartialResult, "no region was listed completely")
+	assert.Empty(t, stacks)
+	assert.Len(t, failed, 2)
+}
+
+func TestNativeStacksAllRegionsFailedOrSkippedAreNotPartial(t *testing.T) {
+	const skippedRegion = "eu-central-1"
+	f, skipped := newOrphanFixture(), newOrphanFixture()
+	failure := errors.New("cannot list instances")
+	f.ec2.instancesErr = failure
+	stacks, err := getNativeStacks(f.cfg, types.AWS,
+		map[string]ec2Client{orphanTestRegion: f.ec2, skippedRegion: skipped.ec2},
+		map[string]elbClient{orphanTestRegion: f.elb, skippedRegion: skipped.elb},
+		map[string]cloudWatchClient{orphanTestRegion: mockCwClient{operationChannel: f.ch}, skippedRegion: mockCwClient{operationChannel: skipped.ch}},
+		nil, map[string]cfClient{orphanTestRegion: f.cf, skippedRegion: skipped.cf}, map[string]bool{skippedRegion: true})
+	assert.ErrorIs(t, err, failure)
+	assert.NotErrorIs(t, err, types.ErrPartialResult, "one region failed, the other was skipped for its CF error")
+	assert.Empty(t, stacks)
+	assertNoMutations(t, f.ch)
+	assertNoMutations(t, skipped.ch)
+}
+
+func TestJoinStacks(t *testing.T) {
+	cfStack, nativeStack := &types.Stack{Name: "cf"}, &types.Stack{Name: "native"}
+	partial := fmt.Errorf("%w: region failed", types.ErrPartialResult)
+	failure := errors.New("every region failed")
+
+	stacks, err := joinStacks([]*types.Stack{cfStack}, nil, []*types.Stack{nativeStack}, nil)
+	assert.NoError(t, err)
+	assert.Len(t, stacks, 2)
+
+	stacks, err = joinStacks([]*types.Stack{cfStack}, partial, []*types.Stack{nativeStack}, partial)
+	assert.ErrorIs(t, err, types.ErrPartialResult)
+	assert.Len(t, stacks, 2, "partial results are kept")
+
+	for name, errs := range map[string][2]error{"cf": {failure, nil}, "native": {partial, failure}} {
+		stacks, err = joinStacks([]*types.Stack{cfStack}, errs[0], []*types.Stack{nativeStack}, errs[1])
+		assert.ErrorIs(t, err, failure, name)
+		assert.NotErrorIs(t, err, types.ErrPartialResult, name)
+		assert.Nil(t, stacks, name)
+	}
 }
 
 func TestNativeStacksSkipRegionsWithFailedCFInventory(t *testing.T) {
@@ -598,6 +649,7 @@ func TestNativeStackListingFailsClosed(t *testing.T) {
 				assert.NoError(t, err) // Optional orphan checks do not abort established cleanup.
 			} else {
 				assert.ErrorIs(t, err, apiErr)
+				assert.ErrorIs(t, err, types.ErrPartialResult, "the healthy region was listed completely")
 			}
 			require.Len(t, stacks, 1, "the failing region yields no stacks, the healthy one does")
 			assert.Equal(t, goodRegion, stacks[0].Region)

@@ -64,8 +64,23 @@ func TestNewInstance(t *testing.T) {
 
 	assert.Equal(t, "instance", instance.Name)
 	assert.Equal(t, "owner", instance.Owner)
-	assert.Equal(t, "bbb", instance.Metadata["zone"])
-	assert.Equal(t, "b", instance.Region)
+	assert.Equal(t, "europe-west1-b", instance.Metadata["zone"])
+	assert.Equal(t, "europe-west1", instance.Region)
+}
+
+func TestGetRegionFromZoneURL(t *testing.T) {
+	cases := map[string]string{
+		"europe-west1-b": "europe-west1",
+		"https://www.googleapis.com/compute/v1/projects/project/zones/northamerica-northeast1-a": "northamerica-northeast1",
+		"us-central1-ai1a": "us-central1",
+		"":                 "unknown",
+		"nodash":           "unknown",
+		"us-central1":      "unknown",
+		"-a":               "unknown",
+	}
+	for zone, expected := range cases {
+		assert.Equal(t, expected, getRegionFromZoneURL(&zone), zone)
+	}
 }
 
 type mockInstancesListAggregator struct {
@@ -132,7 +147,7 @@ func newTestInstance() *compute.Instance {
 	return &compute.Instance{
 		Name:              "instance",
 		CreationTimestamp: "2006-01-02T15:04:05Z",
-		Zone:              "a/bbb",
+		Zone:              "https://www.googleapis.com/compute/v1/projects/project/zones/europe-west1-b",
 		Labels:            map[string]string{config.DefaultOwnerLabel: "owner"},
 		MachineType:       "n1-standard-8",
 	}
