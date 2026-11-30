@@ -23,6 +23,7 @@ import (
 	elb "github.com/aws/aws-sdk-go/service/elbv2"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/rds"
+	"github.com/aws/aws-sdk-go/service/sts"
 	"github.com/hortonworks/cloud-haunter/config"
 	"github.com/hortonworks/cloud-haunter/types"
 	"github.com/stretchr/testify/assert"
@@ -193,7 +194,7 @@ func TestGetVpcs(t *testing.T) {
 	go func() {
 		defer close(operationChannel)
 
-		resources, err := getVpcs(testCfg(), types.AWS, ec2Clients)
+		resources, err := getVpcs(testCfg(), types.AWS, ec2Clients, "")
 		assert.Nil(t, err)
 		assert.Equal(t, 1, len(resources))
 		resource = resources[0]
@@ -233,9 +234,10 @@ func TestDeleteVpcs(t *testing.T) {
 	go func() {
 		defer close(operationChannel)
 
-		deleteVpcs(testCfg(), ec2Clients, vpcs)
+		deleteVpcs(testCfg(), ec2Clients, vpcs, "")
 	}()
 
+	assert.Equal(t, "DescribeNetworkInterfaces", <-operationChannel)
 	assert.Equal(t, "DescribeVpcEndpoints", <-operationChannel)
 	assert.Equal(t, "DeleteVpcEndpoints:vpc-endpoint-id-1,vpc-endpoint-id-2", <-operationChannel)
 	assert.Equal(t, "DescribeNatGateways", <-operationChannel)
@@ -257,6 +259,120 @@ func TestDeleteVpcs(t *testing.T) {
 	assert.Equal(t, "DescribeSecurityGroups", <-operationChannel)
 	assert.Equal(t, "DeleteSecurityGroup:custom-group-id", <-operationChannel)
 	assert.Equal(t, "DeleteVpc:test-vpc-id", <-operationChannel)
+}
+
+func TestGetVpcsSkipsDefaultAndSharedVpcs(t *testing.T) {
+	operationChannel := make(chan string, 10)
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": mockEc2Client{operationChannel: operationChannel, vpcs: []*ec2.Vpc{
+			{VpcId: aws.String("own-vpc"), OwnerId: aws.String("111111111111"), Tags: getVpcTags()},
+			{VpcId: aws.String("default-vpc"), OwnerId: aws.String("111111111111"), IsDefault: aws.Bool(true)},
+			{VpcId: aws.String("shared-vpc"), OwnerId: aws.String("222222222222")},
+		}},
+	}
+
+	resources, err := getVpcs(testCfg(), types.AWS, ec2Clients, "111111111111")
+
+	assert.Nil(t, err)
+	assert.Equal(t, 1, len(resources))
+	assert.Equal(t, "own-vpc", resources[0].ID)
+}
+
+func TestGetVpcsKeepsForeignVpcsWithoutAccountID(t *testing.T) {
+	operationChannel := make(chan string, 10)
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": mockEc2Client{operationChannel: operationChannel, vpcs: []*ec2.Vpc{
+			{VpcId: aws.String("default-vpc"), IsDefault: aws.Bool(true)},
+			{VpcId: aws.String("shared-vpc"), OwnerId: aws.String("222222222222")},
+		}},
+	}
+
+	resources, err := getVpcs(testCfg(), types.AWS, ec2Clients, "")
+
+	assert.Nil(t, err)
+	assert.Equal(t, 1, len(resources))
+	assert.Equal(t, "shared-vpc", resources[0].ID)
+}
+
+func TestDeleteVpcsSkipsVpcInUse(t *testing.T) {
+	testCases := map[string]*ec2.NetworkInterface{
+		"instance attached": {
+			NetworkInterfaceId: aws.String("eni-1"),
+			OwnerId:            aws.String("111111111111"),
+			Attachment:         &ec2.NetworkInterfaceAttachment{AttachmentId: aws.String("eni-attach-1"), InstanceId: aws.String("i-1")},
+		},
+		"requester managed": {
+			NetworkInterfaceId: aws.String("eni-1"),
+			OwnerId:            aws.String("111111111111"),
+			RequesterManaged:   aws.Bool(true),
+			InterfaceType:      aws.String("network_load_balancer"),
+			Description:        aws.String("ELB net/lb/1"),
+		},
+		"foreign owned": {
+			NetworkInterfaceId: aws.String("eni-1"),
+			OwnerId:            aws.String("222222222222"),
+		},
+	}
+	for name, eni := range testCases {
+		t.Run(name, func(t *testing.T) {
+			operationChannel := make(chan string, 100)
+			ec2Clients := map[string]ec2Client{
+				"eu-central-1": mockEc2Client{operationChannel: operationChannel, networkInterfaces: []*ec2.NetworkInterface{eni}},
+			}
+			vpcs := []*types.Resource{{ID: "test-vpc-id", Region: "eu-central-1", ResourceType: types.Vpc, CloudType: types.AWS}}
+
+			errs := deleteVpcs(testCfg(), ec2Clients, vpcs, "111111111111")
+			close(operationChannel)
+
+			assert.Empty(t, errs)
+			var ops []string
+			for op := range operationChannel {
+				ops = append(ops, op)
+			}
+			assert.Equal(t, []string{"DescribeNetworkInterfaces"}, ops)
+		})
+	}
+}
+
+func TestFindVpcBlockers(t *testing.T) {
+	operationChannel := make(chan string, 10)
+	client := mockEc2Client{operationChannel: operationChannel, networkInterfaces: []*ec2.NetworkInterface{
+		{NetworkInterfaceId: aws.String("eni-free"), OwnerId: aws.String("111111111111")},
+		{NetworkInterfaceId: aws.String("eni-detached"), OwnerId: aws.String("111111111111"), Attachment: &ec2.NetworkInterfaceAttachment{AttachmentId: aws.String("a")}},
+		{NetworkInterfaceId: aws.String("eni-inst"), OwnerId: aws.String("111111111111"), Attachment: &ec2.NetworkInterfaceAttachment{InstanceId: aws.String("i-1")}},
+		{NetworkInterfaceId: aws.String("eni-rm"), OwnerId: aws.String("111111111111"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String("network_load_balancer"), Description: aws.String("desc")},
+		{NetworkInterfaceId: aws.String("eni-nat"), OwnerId: aws.String("111111111111"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String("nat_gateway")},
+		{NetworkInterfaceId: aws.String("eni-vpce"), OwnerId: aws.String("111111111111"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String("vpc_endpoint")},
+		{NetworkInterfaceId: aws.String("eni-foreign"), OwnerId: aws.String("222222222222")},
+	}}
+
+	blockers, err := findVpcBlockers(client, "vpc-1", "111111111111")
+
+	assert.Nil(t, err)
+	assert.Equal(t, []string{
+		"network interface eni-inst is attached to instance i-1",
+		"network interface eni-rm is requester-managed (type: network_load_balancer, description: desc)",
+		"network interface eni-foreign is owned by account 222222222222",
+	}, blockers)
+
+	// Without an account ID the ownership check is disabled.
+	blockers, err = findVpcBlockers(client, "vpc-1", "")
+	assert.Nil(t, err)
+	assert.Equal(t, 2, len(blockers))
+}
+
+type mockStsClient struct {
+	output *sts.GetCallerIdentityOutput
+	err    error
+}
+
+func (m mockStsClient) GetCallerIdentity(*sts.GetCallerIdentityInput) (*sts.GetCallerIdentityOutput, error) {
+	return m.output, m.err
+}
+
+func TestFetchAccountID(t *testing.T) {
+	assert.Equal(t, "111111111111", fetchAccountID("[AWS]", mockStsClient{output: &sts.GetCallerIdentityOutput{Account: aws.String("111111111111")}}))
+	assert.Equal(t, "", fetchAccountID("[AWS]", mockStsClient{err: errors.New("no network")}))
 }
 
 func TestGetLoadBalancers(t *testing.T) {
@@ -606,6 +722,9 @@ type mockEc2Client struct {
 	deregisterVolumesChannel chan (string)
 	deregisterImagesChannel  chan (string)
 	operationChannel         chan (string)
+	// vpcs and networkInterfaces override the default DescribeVpcs/DescribeNetworkInterfaces responses when set.
+	vpcs              []*ec2.Vpc
+	networkInterfaces []*ec2.NetworkInterface
 }
 
 func (t mockEc2Client) DescribeInstances(*ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
@@ -677,6 +796,9 @@ func (t mockEc2Client) DetachVolume(input *ec2.DetachVolumeInput) (*ec2.VolumeAt
 
 func (t mockEc2Client) DescribeVpcs(input *ec2.DescribeVpcsInput) (*ec2.DescribeVpcsOutput, error) {
 	t.operationChannel <- "DescribeVpcs"
+	if t.vpcs != nil {
+		return &ec2.DescribeVpcsOutput{Vpcs: t.vpcs}, nil
+	}
 	return &ec2.DescribeVpcsOutput{
 		Vpcs: []*ec2.Vpc{
 			{
@@ -832,6 +954,9 @@ func (t mockEc2Client) DescribeNatGateways(input *ec2.DescribeNatGatewaysInput) 
 
 func (t mockEc2Client) DescribeNetworkInterfaces(input *ec2.DescribeNetworkInterfacesInput) (*ec2.DescribeNetworkInterfacesOutput, error) {
 	t.operationChannel <- "DescribeNetworkInterfaces"
+	if t.networkInterfaces != nil {
+		return &ec2.DescribeNetworkInterfacesOutput{NetworkInterfaces: t.networkInterfaces}, nil
+	}
 	return &ec2.DescribeNetworkInterfacesOutput{
 		NetworkInterfaces: []*ec2.NetworkInterface{
 			{
@@ -1238,7 +1363,7 @@ func TestGetVpcsStopsOnEmptyNextToken(t *testing.T) {
 	}
 
 	resources := runWithTimeout(t, operationChannel, func() []*types.Resource {
-		resources, err := getVpcs(testCfg(), types.AWS, ec2Clients)
+		resources, err := getVpcs(testCfg(), types.AWS, ec2Clients, "")
 		assert.Nil(t, err)
 		return resources
 	})

@@ -30,6 +30,11 @@ func registerGov(cfg *config.Config) {
 			if err != nil {
 				panic("[AWS_GOV] Failed to initialize provider, err: " + err.Error())
 			}
+			if stsClient, err := newStsClient("us-gov-west-1"); err != nil {
+				log.Warnf("[AWS_GOV] Failed to create sts client, ownership checks are disabled, err: %s", err)
+			} else {
+				p.accountID = fetchAccountID("[AWS_GOV]", stsClient)
+			}
 			log.Info("[AWS_GOV] Successfully prepared")
 		})
 		return p
