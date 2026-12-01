@@ -450,6 +450,71 @@ func TestDeleteVpcsWaitsForEniBackedResources(t *testing.T) {
 	}
 }
 
+func testVpcResources() []*types.Resource {
+	return []*types.Resource{
+		{
+			ID:           "test-vpc-id",
+			Name:         "test-vpc-name",
+			Tags:         getEc2Tags(getVpcTags()),
+			Owner:        OWNER,
+			CloudType:    types.AWS,
+			Region:       "eu-central-1",
+			ResourceType: types.Vpc,
+		},
+	}
+}
+
+// TestDeleteVpcsSkipsVpcWithServiceManagedEndpoint covers that a VPC with an endpoint that only
+// its service can delete is skipped with a warning instead of being retried forever.
+func TestDeleteVpcsSkipsVpcWithServiceManagedEndpoint(t *testing.T) {
+	operationChannel := make(chan string)
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": mockEc2Client{operationChannel: operationChannel, vpcEndpoints: []*ec2.VpcEndpoint{
+			{VpcEndpointId: aws.String("vpce-1"), VpcEndpointType: aws.String(ec2.VpcEndpointTypeInterface), RequesterManaged: aws.Bool(true)},
+		}},
+	}
+
+	go func() {
+		defer close(operationChannel)
+
+		deleteVpcs(testCfg(), ec2Clients, testVpcResources(), "")
+	}()
+
+	assert.Equal(t, "DescribeNetworkInterfaces", <-operationChannel)
+	assert.Equal(t, "DescribeVpcEndpoints", <-operationChannel)
+	operation, more := <-operationChannel
+	assert.False(t, more, "the teardown continued with: %s", operation)
+}
+
+// TestDeleteVpcsFailsOnUnsuccessfulEndpointDeletion covers that per-endpoint failures, which
+// DeleteVpcEndpoints reports without failing the call itself, are not swallowed.
+func TestDeleteVpcsFailsOnUnsuccessfulEndpointDeletion(t *testing.T) {
+	operationChannel := make(chan string)
+	ec2Clients := map[string]ec2Client{
+		"eu-central-1": mockEc2Client{
+			operationChannel: operationChannel,
+			vpcEndpoints: []*ec2.VpcEndpoint{
+				{VpcEndpointId: aws.String("vpce-1"), VpcEndpointType: aws.String(ec2.VpcEndpointTypeInterface)},
+			},
+			unsuccessfulEndpoints: []*ec2.UnsuccessfulItem{
+				{ResourceId: aws.String("vpce-1"), Error: &ec2.UnsuccessfulItemError{Message: aws.String("not permitted")}},
+			},
+		},
+	}
+
+	go func() {
+		defer close(operationChannel)
+
+		deleteVpcs(testCfg(), ec2Clients, testVpcResources(), "")
+	}()
+
+	assert.Equal(t, "DescribeNetworkInterfaces", <-operationChannel)
+	assert.Equal(t, "DescribeVpcEndpoints", <-operationChannel)
+	assert.Equal(t, "DeleteVpcEndpoints:vpce-1", <-operationChannel)
+	operation, more := <-operationChannel
+	assert.False(t, more, "the teardown continued with: %s", operation)
+}
+
 func TestGetVpcsSkipsDefaultAndSharedVpcs(t *testing.T) {
 	operationChannel := make(chan string, 10)
 	ec2Clients := map[string]ec2Client{
@@ -534,6 +599,7 @@ func TestFindVpcBlockers(t *testing.T) {
 		{NetworkInterfaceId: aws.String("eni-nat-enum"), OwnerId: aws.String("111111111111"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String(ec2.NetworkInterfaceTypeNatGateway),
 			Attachment: &ec2.NetworkInterfaceAttachment{InstanceOwnerId: aws.String("amazon-aws")}},
 		{NetworkInterfaceId: aws.String("eni-vpce"), OwnerId: aws.String("111111111111"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String("vpc_endpoint")},
+		{NetworkInterfaceId: aws.String("eni-vpce-foreign"), OwnerId: aws.String("222222222222"), RequesterManaged: aws.Bool(true), InterfaceType: aws.String("vpc_endpoint")},
 		{NetworkInterfaceId: aws.String("eni-foreign"), OwnerId: aws.String("222222222222")},
 		{NetworkInterfaceId: aws.String("eni-foreign-attachment"), OwnerId: aws.String("111111111111"),
 			Attachment: &ec2.NetworkInterfaceAttachment{AttachmentId: aws.String("a"), InstanceOwnerId: aws.String("333333333333")}},
@@ -545,6 +611,7 @@ func TestFindVpcBlockers(t *testing.T) {
 	assert.Equal(t, []string{
 		"network interface eni-inst is attached to instance i-1",
 		"network interface eni-rm is requester-managed (type: network_load_balancer, description: desc)",
+		"network interface eni-vpce-foreign is owned by account 222222222222",
 		"network interface eni-foreign is owned by account 222222222222",
 		"network interface eni-foreign-attachment is attached by account 333333333333",
 	}, blockers)
@@ -971,6 +1038,8 @@ type mockEc2Client struct {
 	natGateways       []*ec2.NatGateway
 	// natGatewayStates records the states the last DescribeNatGateways call filtered for.
 	natGatewayStates *[]string
+	// unsuccessfulEndpoints is returned by DeleteVpcEndpoints.
+	unsuccessfulEndpoints []*ec2.UnsuccessfulItem
 }
 
 func (t mockEc2Client) DescribeInstances(*ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
@@ -1120,7 +1189,7 @@ func (t mockEc2Client) DeleteVpcEndpoints(input *ec2.DeleteVpcEndpointsInput) (*
 		ids = append(ids, *id)
 	}
 	t.operationChannel <- "DeleteVpcEndpoints:" + strings.Join(ids, ",")
-	return nil, nil
+	return &ec2.DeleteVpcEndpointsOutput{Unsuccessful: t.unsuccessfulEndpoints}, nil
 }
 
 func (t mockEc2Client) DeleteVpc(input *ec2.DeleteVpcInput) (*ec2.DeleteVpcOutput, error) {
