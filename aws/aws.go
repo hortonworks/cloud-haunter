@@ -21,6 +21,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/endpoints"
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/autoscaling"
@@ -328,7 +329,7 @@ func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[strin
 				log.Debugf("[AWS] Returned number of VPCs in region %s: %d", region, len(vpcsOutput.Vpcs))
 				for _, vpc := range vpcsOutput.Vpcs {
 					if aws.BoolValue(vpc.IsDefault) {
-						log.Infof("[AWS] Skipping VPC: %s in region: %s, it is the default VPC", aws.StringValue(vpc.VpcId), region)
+						log.Debugf("[AWS] Skipping VPC: %s in region: %s, it is the default VPC", aws.StringValue(vpc.VpcId), region)
 						continue
 					}
 					if accountID != "" && aws.StringValue(vpc.OwnerId) != accountID {
@@ -1192,9 +1193,6 @@ func disableDbDeleteProtection(rdsClient rdsClient, stackName string, dbInstance
 	return true, err
 }
 
-/**
- * CloudFormation is not able to delete a VPC if it has dependencies, so we have to delete them manually.
- */
 // removableRequesterManagedEniTypes are requester-managed ENIs whose owners (NAT gateways,
 // VPC endpoints) are deleted by deleteVpcWithDependencies, so they do not block the deletion.
 var removableRequesterManagedEniTypes = map[string]bool{
@@ -1205,8 +1203,8 @@ var removableRequesterManagedEniTypes = map[string]bool{
 }
 
 // findVpcBlockers lists the network interfaces of the VPC that this tool cannot remove
-// (primary ENIs of instances, requester-managed ENIs, ENIs of other accounts) and returns
-// a human-readable reason for each of them.
+// (primary ENIs of instances, requester-managed ENIs, ENIs owned by or attached by other
+// accounts) and returns a human-readable reason for each of them.
 func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, error) {
 	vpcIdFilter := &ec2.Filter{}
 	vpcIdFilter.SetName("vpc-id")
@@ -1228,8 +1226,15 @@ func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, er
 				blockers = append(blockers, fmt.Sprintf("network interface %s is attached to instance %s", eniId, aws.StringValue(eni.Attachment.InstanceId)))
 			case aws.BoolValue(eni.RequesterManaged) && !removableRequesterManagedEniTypes[aws.StringValue(eni.InterfaceType)]:
 				blockers = append(blockers, fmt.Sprintf("network interface %s is requester-managed (type: %s, description: %s)", eniId, aws.StringValue(eni.InterfaceType), aws.StringValue(eni.Description)))
-			case accountID != "" && aws.StringValue(eni.OwnerId) != accountID:
+			case aws.BoolValue(eni.RequesterManaged):
+				// Owned by a NAT gateway or an endpoint that deleteVpcWithDependencies removes,
+				// the checks below must not block on its foreign attachment owner.
+			case accountID == "":
+			case aws.StringValue(eni.OwnerId) != accountID:
 				blockers = append(blockers, fmt.Sprintf("network interface %s is owned by account %s", eniId, aws.StringValue(eni.OwnerId)))
+			case eni.Attachment != nil && aws.StringValue(eni.Attachment.InstanceOwnerId) != "" && aws.StringValue(eni.Attachment.InstanceOwnerId) != accountID:
+				// Detaching such an interface fails with AuthFailure even though we own it.
+				blockers = append(blockers, fmt.Sprintf("network interface %s is attached by account %s", eniId, aws.StringValue(eni.Attachment.InstanceOwnerId)))
 			}
 		}
 		if token := aws.StringValue(output.NextToken); token != "" {
@@ -1241,6 +1246,9 @@ func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, er
 	return blockers, nil
 }
 
+/**
+ * CloudFormation is not able to delete a VPC if it has dependencies, so we have to delete them manually.
+ */
 func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId string, region string) error {
 	log.Infof("[AWS] Deleting endpoints of VPC: %s in stack: %s, region: %s", vpcId, stackName, region)
 
@@ -1256,8 +1264,14 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 	}
 
 	vpcEndpointIds := []*string{}
+	eniBackedEndpoints := 0
 	for _, vpcEndpoint := range vpcEndpoints.VpcEndpoints {
 		vpcEndpointIds = append(vpcEndpointIds, vpcEndpoint.VpcEndpointId)
+		// Gateway endpoints (S3, DynamoDB) are route table entries without network interfaces,
+		// every other endpoint type is backed by a requester-managed network interface.
+		if aws.StringValue(vpcEndpoint.VpcEndpointType) != ec2.VpcEndpointTypeGateway {
+			eniBackedEndpoints++
+		}
 	}
 	if len(vpcEndpointIds) > 0 {
 		log.Debugf("[AWS] Deleting %d endpoints of VPC %s", len(vpcEndpointIds), vpcId)
@@ -1273,8 +1287,17 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 
 	log.Infof("[AWS] Deleting NAT gateways of VPC: %s in stack: %s, region: %s", vpcId, stackName, region)
 
+	// Deleted NAT gateways stay visible for about an hour, so only the ones that still hold a
+	// network interface are of interest here.
+	natGatewayStateFilter := &ec2.Filter{}
+	natGatewayStateFilter.SetName("state")
+	natGatewayStateFilter.SetValues(aws.StringSlice([]string{
+		ec2.NatGatewayStatePending,
+		ec2.NatGatewayStateAvailable,
+		ec2.NatGatewayStateDeleting,
+	}))
 	natGateways, err := ec2Client.DescribeNatGateways(&ec2.DescribeNatGatewaysInput{
-		Filter: []*ec2.Filter{vpcIdFilter},
+		Filter: []*ec2.Filter{vpcIdFilter, natGatewayStateFilter},
 	})
 
 	if err != nil {
@@ -1282,6 +1305,10 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 		return err
 	}
 	for _, natGateway := range natGateways.NatGateways {
+		if aws.StringValue(natGateway.State) == ec2.NatGatewayStateDeleting {
+			log.Debugf("[AWS] NAT gateway: %s of VPC: %s is already being deleted", aws.StringValue(natGateway.NatGatewayId), vpcId)
+			continue
+		}
 		_, err = ec2Client.DeleteNatGateway(&ec2.DeleteNatGatewayInput{
 			NatGatewayId: natGateway.NatGatewayId,
 		})
@@ -1289,6 +1316,16 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			log.Errorf("[AWS] Failed to delete NAT gateway: %s in VPC: %s, stack: %s, err: %s", *natGateway.NatGatewayId, vpcId, stackName, err)
 			return err
 		}
+	}
+
+	// Endpoint and NAT gateway deletion is asynchronous and their requester-managed network
+	// interfaces stay in use for minutes. Detaching those is not permitted, and the internet
+	// gateway and the subnets cannot be deleted either while they exist, so the rest of the VPC
+	// is deleted on a later run instead of failing with an error now.
+	if eniBackedEndpoints > 0 || len(natGateways.NatGateways) > 0 {
+		log.Warnf("[AWS] Deletion of %d endpoints and %d NAT gateways of VPC: %s in stack: %s started, the VPC is deleted on a later run once their network interfaces are released",
+			eniBackedEndpoints, len(natGateways.NatGateways), vpcId, stackName)
+		return nil
 	}
 
 	log.Infof("[AWS] Deleting network interface IDs of VPC: %s in stack: %s, region: %s", vpcId, stackName, region)
@@ -3029,6 +3066,10 @@ func newEc2Client(region string) (*ec2.EC2, error) {
 func newStsClient(region string) (*sts.STS, error) {
 	awsSession, err := newSession(func(config *aws.Config) {
 		config.Region = &region
+		// Some regions resolve to the global sts.amazonaws.com endpoint by default, while the
+		// HTTP client's circuit breaker is keyed by region. An unreachable global endpoint would
+		// then mark the whole region unreachable, so the regional endpoint is enforced here.
+		config.STSRegionalEndpoint = endpoints.RegionalSTSEndpoint
 	})
 	if err != nil {
 		return nil, err
