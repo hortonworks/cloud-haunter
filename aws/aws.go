@@ -1151,12 +1151,13 @@ func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, er
 				blockers = append(blockers, fmt.Sprintf("network interface %s is attached to instance %s", eniId, aws.StringValue(eni.Attachment.InstanceId)))
 			case aws.BoolValue(eni.RequesterManaged) && !removableRequesterManagedEniTypes[aws.StringValue(eni.InterfaceType)]:
 				blockers = append(blockers, fmt.Sprintf("network interface %s is requester-managed (type: %s, description: %s)", eniId, aws.StringValue(eni.InterfaceType), aws.StringValue(eni.Description)))
-			case aws.BoolValue(eni.RequesterManaged):
-				// Owned by a NAT gateway or an endpoint that deleteVpcWithDependencies removes,
-				// the checks below must not block on its foreign attachment owner.
 			case accountID == "":
 			case aws.StringValue(eni.OwnerId) != accountID:
 				blockers = append(blockers, fmt.Sprintf("network interface %s is owned by account %s", eniId, aws.StringValue(eni.OwnerId)))
+			case aws.BoolValue(eni.RequesterManaged):
+				// Our own NAT gateway or endpoint interface, deleteVpcWithDependencies removes it.
+				// Its attachment belongs to an AWS service account, so the check below must not
+				// block on it.
 			case eni.Attachment != nil && aws.StringValue(eni.Attachment.InstanceOwnerId) != "" && aws.StringValue(eni.Attachment.InstanceOwnerId) != accountID:
 				// Detaching such an interface fails with AuthFailure even though we own it.
 				blockers = append(blockers, fmt.Sprintf("network interface %s is attached by account %s", eniId, aws.StringValue(eni.Attachment.InstanceOwnerId)))
@@ -1190,7 +1191,13 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 
 	vpcEndpointIds := []*string{}
 	eniBackedEndpoints := 0
+	serviceManagedEndpoints := []string{}
 	for _, vpcEndpoint := range vpcEndpoints.VpcEndpoints {
+		// Endpoints created by their service cannot be deleted by us, so the VPC stays.
+		if aws.BoolValue(vpcEndpoint.RequesterManaged) {
+			serviceManagedEndpoints = append(serviceManagedEndpoints, aws.StringValue(vpcEndpoint.VpcEndpointId))
+			continue
+		}
 		vpcEndpointIds = append(vpcEndpointIds, vpcEndpoint.VpcEndpointId)
 		// Gateway endpoints (S3, DynamoDB) are route table entries without network interfaces,
 		// every other endpoint type is backed by a requester-managed network interface.
@@ -1198,15 +1205,32 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			eniBackedEndpoints++
 		}
 	}
+	if len(serviceManagedEndpoints) > 0 {
+		log.Warnf("[AWS] Skipping VPC: %s in stack: %s, it has endpoints managed by their service that cannot be deleted: %s",
+			vpcId, stackName, strings.Join(serviceManagedEndpoints, ","))
+		return nil
+	}
 	if len(vpcEndpointIds) > 0 {
 		log.Debugf("[AWS] Deleting %d endpoints of VPC %s", len(vpcEndpointIds), vpcId)
 
-		_, err = ec2Client.DeleteVpcEndpoints(&ec2.DeleteVpcEndpointsInput{
+		deleteEndpointsOutput, err := ec2Client.DeleteVpcEndpoints(&ec2.DeleteVpcEndpointsInput{
 			VpcEndpointIds: vpcEndpointIds,
 		})
 		if err != nil {
 			log.Errorf("[AWS] Failed to delete endpoints of VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
 			return err
+		}
+		// Endpoint deletion fails per endpoint, without an error on the call itself.
+		for _, unsuccessful := range deleteEndpointsOutput.Unsuccessful {
+			message := ""
+			if unsuccessful.Error != nil {
+				message = aws.StringValue(unsuccessful.Error.Message)
+			}
+			log.Errorf("[AWS] Failed to delete endpoint: %s of VPC: %s in stack: %s, err: %s",
+				aws.StringValue(unsuccessful.ResourceId), vpcId, stackName, message)
+		}
+		if count := len(deleteEndpointsOutput.Unsuccessful); count > 0 {
+			return fmt.Errorf("failed to delete %d endpoints of VPC: %s", count, vpcId)
 		}
 	}
 
