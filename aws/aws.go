@@ -1202,9 +1202,10 @@ var removableRequesterManagedEniTypes = map[string]bool{
 	"gateway_load_balancer_endpoint": true,
 }
 
-// findVpcBlockers lists the network interfaces of the VPC that this tool cannot remove
-// (primary ENIs of instances, requester-managed ENIs, ENIs owned by or attached by other
-// accounts) and returns a human-readable reason for each of them.
+// findVpcBlockers lists the dependencies of the VPC that this tool cannot remove (primary ENIs
+// of instances, requester-managed ENIs, ENIs owned by or attached by other accounts, endpoints
+// managed by their service) and returns a human-readable reason for each of them. It runs in
+// dry-run too, so the skips are visible before anything is deleted.
 func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, error) {
 	vpcIdFilter := &ec2.Filter{}
 	vpcIdFilter.SetName("vpc-id")
@@ -1244,6 +1245,26 @@ func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, er
 			break
 		}
 	}
+
+	endpointsInput := &ec2.DescribeVpcEndpointsInput{
+		Filters: []*ec2.Filter{vpcIdFilter},
+	}
+	for {
+		output, err := ec2Client.DescribeVpcEndpoints(endpointsInput)
+		if err != nil {
+			return nil, err
+		}
+		for _, vpcEndpoint := range output.VpcEndpoints {
+			if aws.BoolValue(vpcEndpoint.RequesterManaged) {
+				blockers = append(blockers, fmt.Sprintf("endpoint %s is managed by its service", aws.StringValue(vpcEndpoint.VpcEndpointId)))
+			}
+		}
+		if token := aws.StringValue(output.NextToken); token != "" {
+			endpointsInput.SetNextToken(token)
+		} else {
+			break
+		}
+	}
 	return blockers, nil
 }
 
@@ -1268,7 +1289,8 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 	eniBackedEndpoints := 0
 	serviceManagedEndpoints := []string{}
 	for _, vpcEndpoint := range vpcEndpoints.VpcEndpoints {
-		// Endpoints created by their service cannot be deleted by us, so the VPC stays.
+		// Endpoints created by their service cannot be deleted by us, so the VPC stays. deleteVpcs
+		// reports these as blockers already, this covers the CloudFormation stack path.
 		if aws.BoolValue(vpcEndpoint.RequesterManaged) {
 			serviceManagedEndpoints = append(serviceManagedEndpoints, aws.StringValue(vpcEndpoint.VpcEndpointId))
 			continue
