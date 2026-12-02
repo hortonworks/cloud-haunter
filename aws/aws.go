@@ -21,6 +21,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/endpoints"
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/autoscaling"
@@ -30,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go/service/sts"
 	"github.com/hortonworks/cloud-haunter/config"
 	"github.com/hortonworks/cloud-haunter/types"
 	log "github.com/sirupsen/logrus"
@@ -74,6 +76,26 @@ type awsProvider struct {
 	s3Clients            map[string]*s3.S3
 	iamClient            *iam.IAM
 	govCloud             bool
+	// accountID is the AWS account the credentials belong to. Empty if it could not be
+	// determined, in which case ownership checks are disabled.
+	accountID string
+}
+
+type stsClient interface {
+	GetCallerIdentity(*sts.GetCallerIdentityInput) (*sts.GetCallerIdentityOutput, error)
+}
+
+// fetchAccountID returns the account ID of the current credentials, or an empty string
+// (with a warning) if it cannot be determined.
+func fetchAccountID(logPrefix string, client stsClient) string {
+	identity, err := client.GetCallerIdentity(&sts.GetCallerIdentityInput{})
+	if err != nil {
+		log.Warnf("%s Failed to fetch account ID, ownership checks are disabled, err: %s", logPrefix, err)
+		return ""
+	}
+	accountID := aws.StringValue(identity.Account)
+	log.Debugf("%s Account ID: %s", logPrefix, accountID)
+	return accountID
 }
 
 type ThrottledTransport struct {
@@ -103,6 +125,11 @@ func Register(cfg *config.Config) {
 			}, false)
 			if err != nil {
 				panic("[AWS] Failed to initialize provider, err: " + err.Error())
+			}
+			if stsClient, err := newStsClient("eu-west-1"); err != nil {
+				log.Warnf("[AWS] Failed to create sts client, ownership checks are disabled, err: %s", err)
+			} else {
+				p.accountID = fetchAccountID("[AWS]", stsClient)
 			}
 			log.Info("[AWS] Successfully prepared")
 		})
@@ -268,7 +295,7 @@ func (p awsProvider) GetResources() ([]*types.Resource, error) {
 	log.Debug("[AWS] Fetching Resources")
 	elbClients := p.getElbClientsByRegion()
 	ec2Clients, _ := p.getEc2AndCTClientsByRegion()
-	vpcs, vpcsErr := getVpcs(p.cfg, p.GetCloudType(), ec2Clients)
+	vpcs, vpcsErr := getVpcs(p.cfg, p.GetCloudType(), ec2Clients, p.accountID)
 	if vpcsErr != nil {
 		return nil, vpcsErr
 	}
@@ -280,7 +307,9 @@ func (p awsProvider) GetResources() ([]*types.Resource, error) {
 	return resources, nil
 }
 
-func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[string]ec2Client) ([]*types.Resource, error) {
+// getVpcs returns the VPCs of the account. Default VPCs and VPCs owned by another account
+// (shared with this account via RAM) are skipped, as they cannot/must not be deleted.
+func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[string]ec2Client, accountID string) ([]*types.Resource, error) {
 	log.Debug("[AWS] Fetching VPCs")
 	vpcChan := make(chan *types.Resource)
 	wg := sync.WaitGroup{}
@@ -299,6 +328,14 @@ func getVpcs(cfg *config.Config, cloudType types.CloudType, ec2Clients map[strin
 				}
 				log.Debugf("[AWS] Returned number of VPCs in region %s: %d", region, len(vpcsOutput.Vpcs))
 				for _, vpc := range vpcsOutput.Vpcs {
+					if aws.BoolValue(vpc.IsDefault) {
+						log.Debugf("[AWS] Skipping VPC: %s in region: %s, it is the default VPC", aws.StringValue(vpc.VpcId), region)
+						continue
+					}
+					if accountID != "" && aws.StringValue(vpc.OwnerId) != accountID {
+						log.Infof("[AWS] Skipping VPC: %s in region: %s, it is shared by account: %s", aws.StringValue(vpc.VpcId), region, aws.StringValue(vpc.OwnerId))
+						continue
+					}
 					tags := make(map[string]string)
 					for _, tag := range vpc.Tags {
 						tags[*tag.Key] = *tag.Value
@@ -603,11 +640,11 @@ func (p awsProvider) TerminateResources(resources *types.ResourceContainer) []er
 	elbClients := p.getElbClientsByRegion()
 	ec2Clients, _ := p.getEc2AndCTClientsByRegion()
 	deleteLoadBalancersErr := deleteLoadBalancers(p.cfg, elbClients, ec2Clients, resources.Get(p.GetCloudType()))
-	deleteVpcsErr := deleteVpcs(p.cfg, ec2Clients, resources.Get(p.GetCloudType()))
+	deleteVpcsErr := deleteVpcs(p.cfg, ec2Clients, resources.Get(p.GetCloudType()), p.accountID)
 	return append(deleteVpcsErr, deleteLoadBalancersErr...)
 }
 
-func deleteVpcs(cfg *config.Config, ec2Clients map[string]ec2Client, resources []*types.Resource) []error {
+func deleteVpcs(cfg *config.Config, ec2Clients map[string]ec2Client, resources []*types.Resource, accountID string) []error {
 	regionVpcs := map[string][]*types.Resource{}
 	for _, resource := range resources {
 		if resource.ResourceType == types.Vpc {
@@ -623,6 +660,17 @@ func deleteVpcs(cfg *config.Config, ec2Clients map[string]ec2Client, resources [
 		go func(region string, ec2Client ec2Client, vpcs []*types.Resource) {
 			defer wg.Done()
 			for _, vpc := range vpcs {
+				blockers, err := findVpcBlockers(ec2Client, vpc.ID, accountID)
+				if err != nil {
+					log.Errorf("[AWS] Failed to check network interfaces of VPC: %s in region: %s, err: %s", vpc.ID, region, err)
+					errChan <- err
+					continue
+				}
+				if len(blockers) > 0 {
+					// Not an error: the VPC is legitimately in use, it is retried on the next run.
+					log.Warnf("[AWS] Skipping VPC: %s in region: %s, it is still in use: %s", vpc.ID, region, strings.Join(blockers, "; "))
+					continue
+				}
 				if cfg.DryRun {
 					log.Infof("[AWS] Dry-run set, VPC not deleted: %s in region: %s", vpc.ID, region)
 				} else {
@@ -1145,6 +1193,81 @@ func disableDbDeleteProtection(rdsClient rdsClient, stackName string, dbInstance
 	return true, err
 }
 
+// removableRequesterManagedEniTypes are requester-managed ENIs whose owners (NAT gateways,
+// VPC endpoints) are deleted by deleteVpcWithDependencies, so they do not block the deletion.
+var removableRequesterManagedEniTypes = map[string]bool{
+	"natGateway":                     true,
+	"nat_gateway":                    true,
+	"vpc_endpoint":                   true,
+	"gateway_load_balancer_endpoint": true,
+}
+
+// findVpcBlockers lists the dependencies of the VPC that this tool cannot remove (primary ENIs
+// of instances, requester-managed ENIs, ENIs owned by or attached by other accounts, endpoints
+// managed by their service) and returns a human-readable reason for each of them. It runs in
+// dry-run too, so the skips are visible before anything is deleted.
+func findVpcBlockers(ec2Client ec2Client, vpcId, accountID string) ([]string, error) {
+	vpcIdFilter := &ec2.Filter{}
+	vpcIdFilter.SetName("vpc-id")
+	vpcIdFilter.SetValues([]*string{&vpcId})
+	input := &ec2.DescribeNetworkInterfacesInput{
+		Filters: []*ec2.Filter{vpcIdFilter},
+	}
+
+	var blockers []string
+	for {
+		output, err := ec2Client.DescribeNetworkInterfaces(input)
+		if err != nil {
+			return nil, err
+		}
+		for _, eni := range output.NetworkInterfaces {
+			eniId := aws.StringValue(eni.NetworkInterfaceId)
+			switch {
+			case eni.Attachment != nil && aws.StringValue(eni.Attachment.InstanceId) != "":
+				blockers = append(blockers, fmt.Sprintf("network interface %s is attached to instance %s", eniId, aws.StringValue(eni.Attachment.InstanceId)))
+			case aws.BoolValue(eni.RequesterManaged) && !removableRequesterManagedEniTypes[aws.StringValue(eni.InterfaceType)]:
+				blockers = append(blockers, fmt.Sprintf("network interface %s is requester-managed (type: %s, description: %s)", eniId, aws.StringValue(eni.InterfaceType), aws.StringValue(eni.Description)))
+			case accountID == "":
+			case aws.StringValue(eni.OwnerId) != accountID:
+				blockers = append(blockers, fmt.Sprintf("network interface %s is owned by account %s", eniId, aws.StringValue(eni.OwnerId)))
+			case aws.BoolValue(eni.RequesterManaged):
+				// Our own NAT gateway or endpoint interface, deleteVpcWithDependencies removes it.
+				// Its attachment belongs to an AWS service account, so the check below must not
+				// block on it.
+			case eni.Attachment != nil && aws.StringValue(eni.Attachment.InstanceOwnerId) != "" && aws.StringValue(eni.Attachment.InstanceOwnerId) != accountID:
+				// Detaching such an interface fails with AuthFailure even though we own it.
+				blockers = append(blockers, fmt.Sprintf("network interface %s is attached by account %s", eniId, aws.StringValue(eni.Attachment.InstanceOwnerId)))
+			}
+		}
+		if token := aws.StringValue(output.NextToken); token != "" {
+			input.SetNextToken(token)
+		} else {
+			break
+		}
+	}
+
+	endpointsInput := &ec2.DescribeVpcEndpointsInput{
+		Filters: []*ec2.Filter{vpcIdFilter},
+	}
+	for {
+		output, err := ec2Client.DescribeVpcEndpoints(endpointsInput)
+		if err != nil {
+			return nil, err
+		}
+		for _, vpcEndpoint := range output.VpcEndpoints {
+			if aws.BoolValue(vpcEndpoint.RequesterManaged) {
+				blockers = append(blockers, fmt.Sprintf("endpoint %s is managed by its service", aws.StringValue(vpcEndpoint.VpcEndpointId)))
+			}
+		}
+		if token := aws.StringValue(output.NextToken); token != "" {
+			endpointsInput.SetNextToken(token)
+		} else {
+			break
+		}
+	}
+	return blockers, nil
+}
+
 /**
  * CloudFormation is not able to delete a VPC if it has dependencies, so we have to delete them manually.
  */
@@ -1163,25 +1286,64 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 	}
 
 	vpcEndpointIds := []*string{}
+	eniBackedEndpoints := 0
+	serviceManagedEndpoints := []string{}
 	for _, vpcEndpoint := range vpcEndpoints.VpcEndpoints {
+		// Endpoints created by their service cannot be deleted by us, so the VPC stays. deleteVpcs
+		// reports these as blockers already, this covers the CloudFormation stack path.
+		if aws.BoolValue(vpcEndpoint.RequesterManaged) {
+			serviceManagedEndpoints = append(serviceManagedEndpoints, aws.StringValue(vpcEndpoint.VpcEndpointId))
+			continue
+		}
 		vpcEndpointIds = append(vpcEndpointIds, vpcEndpoint.VpcEndpointId)
+		// Gateway endpoints (S3, DynamoDB) are route table entries without network interfaces,
+		// every other endpoint type is backed by a requester-managed network interface.
+		if aws.StringValue(vpcEndpoint.VpcEndpointType) != ec2.VpcEndpointTypeGateway {
+			eniBackedEndpoints++
+		}
+	}
+	if len(serviceManagedEndpoints) > 0 {
+		log.Warnf("[AWS] Skipping VPC: %s in stack: %s, it has endpoints managed by their service that cannot be deleted: %s",
+			vpcId, stackName, strings.Join(serviceManagedEndpoints, ","))
+		return nil
 	}
 	if len(vpcEndpointIds) > 0 {
 		log.Debugf("[AWS] Deleting %d endpoints of VPC %s", len(vpcEndpointIds), vpcId)
 
-		_, err = ec2Client.DeleteVpcEndpoints(&ec2.DeleteVpcEndpointsInput{
+		deleteEndpointsOutput, err := ec2Client.DeleteVpcEndpoints(&ec2.DeleteVpcEndpointsInput{
 			VpcEndpointIds: vpcEndpointIds,
 		})
 		if err != nil {
 			log.Errorf("[AWS] Failed to delete endpoints of VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
 			return err
 		}
+		// Endpoint deletion fails per endpoint, without an error on the call itself.
+		for _, unsuccessful := range deleteEndpointsOutput.Unsuccessful {
+			message := ""
+			if unsuccessful.Error != nil {
+				message = aws.StringValue(unsuccessful.Error.Message)
+			}
+			log.Errorf("[AWS] Failed to delete endpoint: %s of VPC: %s in stack: %s, err: %s",
+				aws.StringValue(unsuccessful.ResourceId), vpcId, stackName, message)
+		}
+		if count := len(deleteEndpointsOutput.Unsuccessful); count > 0 {
+			return fmt.Errorf("failed to delete %d endpoints of VPC: %s", count, vpcId)
+		}
 	}
 
 	log.Infof("[AWS] Deleting NAT gateways of VPC: %s in stack: %s, region: %s", vpcId, stackName, region)
 
+	// Deleted NAT gateways stay visible for about an hour, so only the ones that still hold a
+	// network interface are of interest here.
+	natGatewayStateFilter := &ec2.Filter{}
+	natGatewayStateFilter.SetName("state")
+	natGatewayStateFilter.SetValues(aws.StringSlice([]string{
+		ec2.NatGatewayStatePending,
+		ec2.NatGatewayStateAvailable,
+		ec2.NatGatewayStateDeleting,
+	}))
 	natGateways, err := ec2Client.DescribeNatGateways(&ec2.DescribeNatGatewaysInput{
-		Filter: []*ec2.Filter{vpcIdFilter},
+		Filter: []*ec2.Filter{vpcIdFilter, natGatewayStateFilter},
 	})
 
 	if err != nil {
@@ -1189,13 +1351,27 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 		return err
 	}
 	for _, natGateway := range natGateways.NatGateways {
+		if aws.StringValue(natGateway.State) == ec2.NatGatewayStateDeleting {
+			log.Debugf("[AWS] NAT gateway: %s of VPC: %s is already being deleted", aws.StringValue(natGateway.NatGatewayId), vpcId)
+			continue
+		}
 		_, err = ec2Client.DeleteNatGateway(&ec2.DeleteNatGatewayInput{
 			NatGatewayId: natGateway.NatGatewayId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete NAT gateway: %s in stack: %s, err: %s", *natGateway.NatGatewayId, stackName, err)
+			log.Errorf("[AWS] Failed to delete NAT gateway: %s in VPC: %s, stack: %s, err: %s", *natGateway.NatGatewayId, vpcId, stackName, err)
 			return err
 		}
+	}
+
+	// Endpoint and NAT gateway deletion is asynchronous and their requester-managed network
+	// interfaces stay in use for minutes. Detaching those is not permitted, and the internet
+	// gateway and the subnets cannot be deleted either while they exist, so the rest of the VPC
+	// is deleted on a later run instead of failing with an error now.
+	if eniBackedEndpoints > 0 || len(natGateways.NatGateways) > 0 {
+		log.Warnf("[AWS] Deletion of %d endpoints and %d NAT gateways of VPC: %s in stack: %s started, the VPC is deleted on a later run once their network interfaces are released",
+			eniBackedEndpoints, len(natGateways.NatGateways), vpcId, stackName)
+		return nil
 	}
 
 	log.Infof("[AWS] Deleting network interface IDs of VPC: %s in stack: %s, region: %s", vpcId, stackName, region)
@@ -1215,7 +1391,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 				Force:        aws.Bool(true),
 			})
 			if err != nil {
-				log.Errorf("[AWS] Failed to detach network interface ID: %s in stack: %s, err: %s", *eni.NetworkInterfaceId, stackName, err)
+				log.Errorf("[AWS] Failed to detach network interface ID: %s in VPC: %s, stack: %s, err: %s", *eni.NetworkInterfaceId, vpcId, stackName, err)
 				return err
 			}
 		}
@@ -1223,7 +1399,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			NetworkInterfaceId: eni.NetworkInterfaceId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete network interface ID: %s in stack: %s, err: %s", *eni.NetworkInterfaceId, stackName, err)
+			log.Errorf("[AWS] Failed to delete network interface ID: %s in VPC: %s, stack: %s, err: %s", *eni.NetworkInterfaceId, vpcId, stackName, err)
 			return err
 		}
 	}
@@ -1247,7 +1423,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			VpcId:             &vpcId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to detach internet gateway: %s in stack: %s, err: %s", *igw.InternetGatewayId, stackName, err)
+			log.Errorf("[AWS] Failed to detach internet gateway: %s in VPC: %s, stack: %s, err: %s", *igw.InternetGatewayId, vpcId, stackName, err)
 			return err
 		}
 
@@ -1255,7 +1431,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			InternetGatewayId: igw.InternetGatewayId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete internet gateway: %s in stack: %s, err: %s", *igw.InternetGatewayId, stackName, err)
+			log.Errorf("[AWS] Failed to delete internet gateway: %s in VPC: %s, stack: %s, err: %s", *igw.InternetGatewayId, vpcId, stackName, err)
 			return err
 		}
 	}
@@ -1275,7 +1451,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			EgressOnlyInternetGatewayId: eigw.EgressOnlyInternetGatewayId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete egress-only internet gateway: %s in stack: %s, err: %s", *eigw.EgressOnlyInternetGatewayId, stackName, err)
+			log.Errorf("[AWS] Failed to delete egress-only internet gateway: %s in VPC: %s, stack: %s, err: %s", *eigw.EgressOnlyInternetGatewayId, vpcId, stackName, err)
 			return err
 		}
 	}
@@ -1305,7 +1481,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 						AssociationId: assoc.RouteTableAssociationId,
 					})
 					if err != nil {
-						log.Errorf("[AWS] Failed to disassociate route table: %s in stack: %s, err: %s", *rt.RouteTableId, stackName, err)
+						log.Errorf("[AWS] Failed to disassociate route table: %s in VPC: %s, stack: %s, err: %s", *rt.RouteTableId, vpcId, stackName, err)
 						return err
 					}
 				}
@@ -1314,7 +1490,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 				RouteTableId: rt.RouteTableId,
 			})
 			if err != nil {
-				log.Errorf("[AWS] Failed to delete route table: %s in stack: %s, err: %s", *rt.RouteTableId, stackName, err)
+				log.Errorf("[AWS] Failed to delete route table: %s in VPC: %s, stack: %s, err: %s", *rt.RouteTableId, vpcId, stackName, err)
 				return err
 			}
 		}
@@ -1334,7 +1510,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			SubnetId: subnet.SubnetId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete subnet: %s in stack: %s, err: %s", *subnet.SubnetId, stackName, err)
+			log.Errorf("[AWS] Failed to delete subnet: %s in VPC: %s, stack: %s, err: %s", *subnet.SubnetId, vpcId, stackName, err)
 			return err
 		}
 	}
@@ -1353,7 +1529,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 				NetworkAclId: acl.NetworkAclId,
 			})
 			if err != nil {
-				log.Errorf("[AWS] Failed to delete network ACL: %s in stack: %s, err: %s", *acl.NetworkAclId, stackName, err)
+				log.Errorf("[AWS] Failed to delete network ACL: %s in VPC: %s, stack: %s, err: %s", *acl.NetworkAclId, vpcId, stackName, err)
 				return err
 			}
 		}
@@ -1375,7 +1551,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 				IpPermissions: securityGroup.IpPermissions,
 			})
 			if err != nil {
-				log.Errorf("[AWS] Failed to revoke ingress rules for security group: %s in stack: %s, err: %s", *securityGroup.GroupId, stackName, err)
+				log.Errorf("[AWS] Failed to revoke ingress rules for security group: %s in VPC: %s, stack: %s, err: %s", *securityGroup.GroupId, vpcId, stackName, err)
 				return err
 			}
 		}
@@ -1385,7 +1561,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 				IpPermissions: securityGroup.IpPermissionsEgress,
 			})
 			if err != nil {
-				log.Errorf("[AWS] Failed to revoke egress rules for security group: %s in stack: %s, err: %s", *securityGroup.GroupId, stackName, err)
+				log.Errorf("[AWS] Failed to revoke egress rules for security group: %s in VPC: %s, stack: %s, err: %s", *securityGroup.GroupId, vpcId, stackName, err)
 				return err
 			}
 		}
@@ -1398,7 +1574,7 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 			GroupId: securityGroup.GroupId,
 		})
 		if err != nil {
-			log.Errorf("[AWS] Failed to delete security group: %s in stack: %s, err: %s", *securityGroup.GroupId, stackName, err)
+			log.Errorf("[AWS] Failed to delete security group: %s in VPC: %s, stack: %s, err: %s", *securityGroup.GroupId, vpcId, stackName, err)
 			return err
 		}
 	}
@@ -2931,6 +3107,20 @@ func newEc2Client(region string) (*ec2.EC2, error) {
 		return nil, err
 	}
 	return ec2.New(awsSession), nil
+}
+
+func newStsClient(region string) (*sts.STS, error) {
+	awsSession, err := newSession(func(config *aws.Config) {
+		config.Region = &region
+		// Some regions resolve to the global sts.amazonaws.com endpoint by default, while the
+		// HTTP client's circuit breaker is keyed by region. An unreachable global endpoint would
+		// then mark the whole region unreachable, so the regional endpoint is enforced here.
+		config.STSRegionalEndpoint = endpoints.RegionalSTSEndpoint
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sts.New(awsSession), nil
 }
 
 func newS3Client(region string) (*s3.S3, error) {
