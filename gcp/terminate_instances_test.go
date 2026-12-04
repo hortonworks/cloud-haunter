@@ -164,7 +164,7 @@ func writeJSON(w http.ResponseWriter, body interface{}) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func newFakeComputeProvider(t *testing.T, api *fakeComputeAPI, dryRun bool) gcpProvider {
+func newFakeComputeProvider(t *testing.T, api http.Handler, dryRun bool) gcpProvider {
 	server := httptest.NewServer(api)
 	t.Cleanup(server.Close)
 	computeClient, err := compute.New(server.Client())

@@ -1,6 +1,7 @@
 package action
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"testing"
@@ -30,7 +31,7 @@ func (d *mockDispatcher) Send(op types.OpType, filters []types.FilterType, items
 func TestNotification(t *testing.T) {
 	t.Parallel()
 	mock := &mockDispatcher{}
-	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}, ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	err := NewNotification(cfg).Execute(types.Instances, []types.FilterType{}, []types.CloudItem{types.Access{}})
 
@@ -43,7 +44,7 @@ func TestNotification(t *testing.T) {
 func TestNotificationSkipsWhenNoItems(t *testing.T) {
 	t.Parallel()
 	mock := &mockDispatcher{}
-	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}, ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	err := notificationAction{cfg}.Execute(types.Instances, nil, nil)
 
@@ -57,7 +58,7 @@ func TestNotificationFansOutToAllDispatchers(t *testing.T) {
 	t.Parallel()
 	a := &mockDispatcher{}
 	b := &mockDispatcher{}
-	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"a": a, "b": b}}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"a": a, "b": b}, ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	err := notificationAction{cfg}.Execute(types.Instances, nil, []types.CloudItem{types.Access{}})
 
@@ -66,15 +67,18 @@ func TestNotificationFansOutToAllDispatchers(t *testing.T) {
 	assert.Equal(t, 1, b.calls)
 }
 
-// TestNotificationToleratesDispatcherError verifies a dispatcher error is logged
-// rather than propagated (Execute must not panic).
+// TestNotificationToleratesDispatcherError verifies a dispatcher error is
+// recorded in the error log rather than propagated.
 func TestNotificationToleratesDispatcherError(t *testing.T) {
 	t.Parallel()
 	mock := &mockDispatcher{err: errors.New("boom")}
-	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}, ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	err := notificationAction{cfg}.Execute(types.Instances, nil, []types.CloudItem{types.Access{}})
 
 	assert.NoError(t, err)
 	assert.Equal(t, 1, mock.calls)
+	assert.Equal(t, []types.Problem{
+		{Source: "NOTIFICATION", Message: "mock failed to send the message: boom"},
+	}, recordedProblems(cfg))
 }

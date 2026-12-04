@@ -1,6 +1,7 @@
 package action
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ func budgetCfg(providers map[types.CloudType]types.CloudProvider, dispatchers ma
 		BudgetLimit:    100,
 		CloudProviders: testutil.CostRegistry(providers),
 		Dispatchers:    dispatchers,
+		ErrorLog:       types.NewErrorLog(&bytes.Buffer{}),
 	}
 }
 
@@ -162,7 +164,7 @@ func TestBudgetNotificationSkipsCloudsThatDoNotReportCosts(t *testing.T) {
 	assert.Equal(t, map[string]float64{"owner": 101}, reportedOwners(dispatcher.reports[0]))
 }
 
-func TestBudgetNotificationRemindsTheOtherCloudsOwnersAndFailsWhenACloudCannotReportCosts(t *testing.T) {
+func TestBudgetNotificationRemindsTheOtherCloudsOwnersAndRecordsWhenACloudCannotReportCosts(t *testing.T) {
 	t.Parallel()
 	dispatcher := &budgetDispatcher{}
 	failing := &testutil.FakeCostProvider{CostErr: errors.New("billing unavailable")}
@@ -173,12 +175,15 @@ func TestBudgetNotificationRemindsTheOtherCloudsOwnersAndFailsWhenACloudCannotRe
 
 	err := runBudgetNotification(t, cfg, &types.Instance{Name: "a", Owner: "owner"})
 
-	assert.EqualError(t, err, "billing unavailable")
+	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"owner": 101}, reportedOwners(dispatcher.reports[0]))
 	assert.Len(t, failing.CostWindows, 1)
+	assert.Equal(t, []types.Problem{
+		{Source: "BUDGET_NOTIFICATION", Cloud: types.GCP, Message: "failed to fetch the ignored costs, its spend is left out: billing unavailable"},
+	}, recordedProblems(cfg))
 }
 
-func TestBudgetNotificationFailsWhenACloudCannotReportCostsAndNobodyIsOverTheLimit(t *testing.T) {
+func TestBudgetNotificationRecordsWhenACloudCannotReportCostsAndNobodyIsOverTheLimit(t *testing.T) {
 	t.Parallel()
 	dispatcher := &budgetDispatcher{}
 	cfg := budgetCfg(map[types.CloudType]types.CloudProvider{types.GCP: &testutil.FakeCostProvider{CostErr: errors.New("billing unavailable")}},
@@ -186,8 +191,29 @@ func TestBudgetNotificationFailsWhenACloudCannotReportCostsAndNobodyIsOverTheLim
 
 	err := runBudgetNotification(t, cfg, &types.Instance{Name: "a", Owner: "owner"})
 
-	assert.EqualError(t, err, "billing unavailable")
+	require.NoError(t, err)
 	assert.Empty(t, dispatcher.reports)
+	assert.Equal(t, []types.Problem{
+		{Source: "BUDGET_NOTIFICATION", Cloud: types.GCP, Message: "failed to fetch the ignored costs, its spend is left out: billing unavailable"},
+	}, recordedProblems(cfg))
+}
+
+func TestBudgetNotificationRecordsEveryCloudThatCannotReportCosts(t *testing.T) {
+	t.Parallel()
+	dispatcher := &budgetDispatcher{}
+	cfg := budgetCfg(map[types.CloudType]types.CloudProvider{
+		types.AWS:   &testutil.FakeCostProvider{CostErr: errors.New("cost explorer unavailable")},
+		types.AZURE: &testutil.FakeCostProvider{CostErr: errors.New("cost management unavailable")},
+	}, map[string]types.Dispatcher{"budget": dispatcher})
+
+	err := runBudgetNotification(t, cfg, &types.Instance{Name: "a", Owner: "owner"})
+
+	require.NoError(t, err)
+	assert.Empty(t, dispatcher.reports)
+	assert.ElementsMatch(t, []types.Problem{
+		{Source: "BUDGET_NOTIFICATION", Cloud: types.AWS, Message: "failed to fetch the ignored costs, its spend is left out: cost explorer unavailable"},
+		{Source: "BUDGET_NOTIFICATION", Cloud: types.AZURE, Message: "failed to fetch the ignored costs, its spend is left out: cost management unavailable"},
+	}, recordedProblems(cfg))
 }
 
 func TestAwsItemsWithEmptyIgnoreLabel(t *testing.T) {
@@ -217,7 +243,7 @@ func TestBudgetNotificationSendsNothingWhenNobodyIsOverTheLimit(t *testing.T) {
 	assert.Empty(t, dispatcher.reports)
 }
 
-func TestBudgetNotificationReportsDispatchFailuresAndSkipsPlainDispatchers(t *testing.T) {
+func TestBudgetNotificationRecordsDispatchFailuresAndSkipsPlainDispatchers(t *testing.T) {
 	t.Parallel()
 	plain := &mockDispatcher{}
 	failing := &budgetDispatcher{err: errors.New("webhook rejected")}
@@ -226,9 +252,29 @@ func TestBudgetNotificationReportsDispatchFailuresAndSkipsPlainDispatchers(t *te
 
 	err := runBudgetNotification(t, cfg, &types.Instance{Name: "a", Owner: "owner"})
 
-	assert.EqualError(t, err, "webhook rejected")
+	require.NoError(t, err)
 	assert.Len(t, failing.reports, 1)
 	assert.Equal(t, 0, plain.calls)
+	assert.Equal(t, []types.Problem{
+		{Source: "BUDGET_NOTIFICATION", Message: "failing failed to send the budget report: webhook rejected"},
+	}, recordedProblems(cfg))
+}
+
+func TestBudgetNotificationSendsWithTheOtherDispatchersWhenOneFails(t *testing.T) {
+	t.Parallel()
+	failing := &budgetDispatcher{err: errors.New("webhook rejected")}
+	healthy := &budgetDispatcher{}
+	cfg := budgetCfg(map[types.CloudType]types.CloudProvider{types.AWS: costs(map[string]float64{"owner": 101}, nil)},
+		map[string]types.Dispatcher{"failing": failing, "healthy": healthy})
+
+	err := runBudgetNotification(t, cfg, &types.Instance{Name: "a", Owner: "owner"})
+
+	require.NoError(t, err)
+	assert.Len(t, failing.reports, 1)
+	assert.Len(t, healthy.reports, 1)
+	assert.Equal(t, []types.Problem{
+		{Source: "BUDGET_NOTIFICATION", Message: "failing failed to send the budget report: webhook rejected"},
+	}, recordedProblems(cfg))
 }
 
 func excludedAzureOwners(owners ...string) types.IFilterConfig {

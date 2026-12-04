@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -159,7 +161,7 @@ func TestChainOperationFilterAction(t *testing.T) {
 				fakes[cloud] = &testutil.FakeProvider{Instances: instances}
 			}
 
-			cfg := &config.Config{CloudProviders: testutil.Registry(fakes)}
+			cfg := &config.Config{CloudProviders: testutil.Registry(fakes), ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 			if c.filterYAML != "" {
 				cfg.FilterConfig = loadInlineConfig(t, c.filterYAML)
 			}
@@ -181,7 +183,7 @@ func TestChainProviderReadErrorStopsBeforeAction(t *testing.T) {
 	cfg := &config.Config{CloudProviders: testutil.Registry(map[types.CloudType]*testutil.FakeProvider{
 		types.AWS:   {Instances: []*types.Instance{inst("aws-run", "alice", types.AWS, types.Running)}, GetErr: assert.AnError},
 		types.AZURE: {Instances: []*types.Instance{inst("az-run", "bob", types.AZURE, types.Running)}},
-	})}
+	}), ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	items, err := operation.NewInstances(cfg).Execute([]types.CloudType{types.AWS, types.AZURE})
 
@@ -205,7 +207,7 @@ func TestChainStopActionRoutesFilteredItems(t *testing.T) {
 	cfg := &config.Config{CloudProviders: testutil.Registry(map[types.CloudType]*testutil.FakeProvider{
 		types.AWS:   awsFake,
 		types.AZURE: azFake,
-	})}
+	}), ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 
 	runChain(t,
 		operation.NewInstances(cfg),
@@ -221,6 +223,40 @@ func TestChainStopActionRoutesFilteredItems(t *testing.T) {
 
 	require.Len(t, azFake.StopInstancesCalls, 1)
 	assert.Equal(t, []string{"az-run"}, names(instancesToItems(azFake.StopInstancesCalls[0].Get(types.AZURE))))
+}
+
+// TestChainTerminationToleratesAFailingProvider verifies that a provider failing to terminate its instances does not
+// fail the chain: the other cloud is still terminated and the failure is recorded in the error log.
+func TestChainTerminationToleratesAFailingProvider(t *testing.T) {
+	t.Parallel()
+
+	awsFake := &testutil.FakeProvider{
+		Instances: []*types.Instance{inst("aws-run", "alice", types.AWS, types.Running)},
+		OpErr:     []error{errors.New("instance is protected")},
+	}
+	azFake := &testutil.FakeProvider{Instances: []*types.Instance{inst("az-run", "bob", types.AZURE, types.Running)}}
+	errorLogOut := &bytes.Buffer{}
+	cfg := &config.Config{CloudProviders: testutil.Registry(map[types.CloudType]*testutil.FakeProvider{
+		types.AWS:   awsFake,
+		types.AZURE: azFake,
+	}), ErrorLog: types.NewErrorLog(errorLogOut)}
+
+	runChain(t,
+		operation.NewInstances(cfg),
+		[]types.Filter{filter.NewRunning(cfg)},
+		[]types.FilterType{types.RunningFilter},
+		action.NewTermination(cfg),
+		[]types.CloudType{types.AWS, types.AZURE},
+	)
+
+	assert.Len(t, awsFake.TerminateInstancesCalls, 1)
+	assert.Len(t, azFake.TerminateInstancesCalls, 1, "the healthy cloud is still terminated")
+	problems := cfg.ErrorLog.Problems()
+	require.Len(t, problems, 1)
+	assert.Equal(t, "TERMINATION", problems[0].Source)
+	assert.Equal(t, types.AWS, problems[0].Cloud)
+	assert.Equal(t, "failed to terminate instances: instance is protected", problems[0].Message)
+	assert.Equal(t, types.FormatProblem(problems[0])+"\n", errorLogOut.String(), "the problem is written to the error log")
 }
 
 // instancesToItems adapts a []*types.Instance to []types.CloudItem so the shared

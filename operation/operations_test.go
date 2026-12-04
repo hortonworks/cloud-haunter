@@ -104,6 +104,51 @@ func TestOperationsFailOnProviderError(t *testing.T) {
 			items, err := newOp(cfg).Execute([]types.CloudType{types.DUMMY, types.AWS})
 			assert.ErrorContains(t, err, "[DUMMY] boom", "the error names the failing cloud")
 			assert.Empty(t, items)
+			assert.Empty(t, cfg.ErrorLog.Problems(), "a hard failure is returned, not recorded")
+		})
+	}
+}
+
+// TestOperationsRecordPartialResults verifies that every operation records a provider's partial result in the error
+// log of its config, and still succeeds with the items of the other providers.
+func TestOperationsRecordPartialResults(t *testing.T) {
+	t.Parallel()
+	ops := map[string]func(*config.Config) types.Operation{
+		"instances": NewInstances,
+		"accesses":  NewAccess,
+		"databases": NewDatabases,
+		"disks":     NewDisks,
+		"images":    NewImages,
+		"stacks":    NewStacks,
+		"alerts":    NewAlerts,
+		"storages":  NewStorages,
+		"resources": NewResources,
+		"billable":  NewBillableResources,
+	}
+
+	for name, newOp := range ops {
+		name, newOp := name, newOp
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := providerCfg(map[types.CloudType]types.CloudProvider{
+				types.DUMMY: &mockProvider{err: fmt.Errorf("%w: region unreachable", types.ErrPartialResult)},
+				types.AWS:   &mockProvider{},
+			})
+
+			_, err := newOp(cfg).Execute([]types.CloudType{types.DUMMY, types.AWS})
+
+			assert.NoError(t, err)
+			problems := cfg.ErrorLog.Problems()
+			// billable collects instances, databases and disks, so the partial provider is recorded once for each of them
+			wantProblems := 1
+			if name == "billable" {
+				wantProblems = 3
+			}
+			assert.Len(t, problems, wantProblems, "the partial result is recorded once per collection")
+			for _, problem := range problems {
+				assert.Equal(t, "OPERATION", problem.Source)
+				assert.Contains(t, problem.Message, ", continuing with the partial result: [DUMMY] partial result: region unreachable")
+			}
 		})
 	}
 }

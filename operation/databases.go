@@ -18,7 +18,7 @@ type databases struct {
 func (o databases) Execute(clouds []types.CloudType) ([]types.CloudItem, error) {
 	log.Debugf("[GET_DATABASES] Collecting databases on: [%s]", clouds)
 	itemsChan, errChan := o.collect(clouds)
-	return wait(itemsChan, errChan, "[GET_DATABASES] Failed to collect databases")
+	return wait(itemsChan, errChan, "[GET_DATABASES] Failed to collect databases", o.cfg.ErrorLog)
 }
 
 func (o databases) collect(clouds []types.CloudType) (chan []types.CloudItem, chan error) {

@@ -41,11 +41,12 @@ func TestCleanupReturnsErrorOnUnsupportedType(t *testing.T) {
 	})
 
 	assert.Error(t, err)
+	assert.Empty(t, recordedProblems(cfg), "an unsupported type is fatal, not a recorded problem")
 }
 
-// TestCleanupReturnsErrorOnProviderFailure verifies a provider error is
-// aggregated and returned instead of crashing the process.
-func TestCleanupReturnsErrorOnProviderFailure(t *testing.T) {
+// TestCleanupRecordsProviderFailure verifies a provider error does not fail the
+// action but is recorded in the error log.
+func TestCleanupRecordsProviderFailure(t *testing.T) {
 	t.Parallel()
 	mock := newMockProvider()
 	mock.opErr = []error{errors.New("boom")}
@@ -55,5 +56,49 @@ func TestCleanupReturnsErrorOnProviderFailure(t *testing.T) {
 		&types.Storage{CloudType: types.AWS},
 	})
 
-	assert.Error(t, err)
+	assert.NoError(t, err)
+	assert.Equal(t, []types.Problem{
+		{Source: "CLEANUP", Cloud: types.AWS, Message: "failed to clean up storages: boom"},
+	}, recordedProblems(cfg))
+}
+
+// TestCleanupContinuesWithTheOtherCloudsOnProviderFailure verifies that a
+// failing cloud does not stop the cleanup on the other clouds and that only the
+// failing cloud is recorded.
+func TestCleanupContinuesWithTheOtherCloudsOnProviderFailure(t *testing.T) {
+	t.Parallel()
+	failing := newMockProvider()
+	failing.opErr = []error{errors.New("boom")}
+	healthy := newMockProvider()
+	cfg := providerCfg(map[types.CloudType]*mockProvider{types.AWS: failing, types.AZURE: healthy})
+
+	err := cleanupAction{cfg}.Execute(types.Storages, nil, []types.CloudItem{
+		&types.Storage{CloudType: types.AWS},
+		&types.Storage{CloudType: types.AZURE},
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, 1, healthy.cleanupStorages, "the healthy cloud is still cleaned up")
+	assert.Equal(t, []types.Problem{
+		{Source: "CLEANUP", Cloud: types.AWS, Message: "failed to clean up storages: boom"},
+	}, recordedProblems(cfg))
+}
+
+// TestCleanupRecordsEveryProviderError verifies each error returned by the
+// provider is recorded as a separate problem.
+func TestCleanupRecordsEveryProviderError(t *testing.T) {
+	t.Parallel()
+	mock := newMockProvider()
+	mock.opErr = []error{errors.New("first"), errors.New("second")}
+	cfg := providerCfg(map[types.CloudType]*mockProvider{types.AWS: mock})
+
+	err := cleanupAction{cfg}.Execute(types.Storages, nil, []types.CloudItem{
+		&types.Storage{CloudType: types.AWS},
+	})
+
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []types.Problem{
+		{Source: "CLEANUP", Cloud: types.AWS, Message: "failed to clean up storages: first"},
+		{Source: "CLEANUP", Cloud: types.AWS, Message: "failed to clean up storages: second"},
+	}, recordedProblems(cfg))
 }

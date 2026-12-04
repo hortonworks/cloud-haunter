@@ -92,6 +92,10 @@ type Config struct {
 
 	// Dispatchers is the registry of available notification dispatchers.
 	Dispatchers map[string]types.Dispatcher
+
+	// ErrorLog collects the tolerated problems of the run, e.g. resources that
+	// could not be cleaned up, instead of failing the run. main always sets it.
+	ErrorLog *types.ErrorLog
 }
 
 // LoadEnv populates the environment-derived tunables (RETENTION_DAYS,

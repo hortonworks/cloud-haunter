@@ -1,7 +1,9 @@
 package action
 
 import (
+	"bytes"
 	"sync"
+	"time"
 
 	"github.com/hortonworks/cloud-haunter/config"
 	"github.com/hortonworks/cloud-haunter/types"
@@ -130,12 +132,23 @@ func (p *mockProvider) CleanupStorages(c *types.StorageContainer, retentionDays 
 }
 
 // providerCfg builds a config whose CloudProviders registry returns the given
-// provider for each supplied cloud type.
+// provider for each supplied cloud type, with an error log that collects the
+// problems the action tolerated.
 func providerCfg(providers map[types.CloudType]*mockProvider) *config.Config {
 	registry := map[types.CloudType]func() types.CloudProvider{}
 	for cloud, p := range providers {
 		p := p
 		registry[cloud] = func() types.CloudProvider { return p }
 	}
-	return &config.Config{CloudProviders: registry}
+	return &config.Config{CloudProviders: registry, ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
+}
+
+// recordedProblems returns the problems recorded in the error log of cfg without
+// their time stamps, so tests can compare them with expected values.
+func recordedProblems(cfg *config.Config) []types.Problem {
+	problems := cfg.ErrorLog.Problems()
+	for i := range problems {
+		problems[i].Time = time.Time{}
+	}
+	return problems
 }

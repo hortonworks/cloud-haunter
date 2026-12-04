@@ -609,6 +609,119 @@ func TestRemoveCfStack(t *testing.T) {
 	assert.Equal(t, "WaitUntilStackDeleteComplete", <-operationChannel)
 }
 
+// failingWaitCfClient is a CloudFormation stack without resources whose deletion never completes.
+type failingWaitCfClient struct {
+	mockCfClient
+	waitErr        error
+	describeOutput *cloudformation.DescribeStacksOutput
+	describeErr    error
+}
+
+func (t failingWaitCfClient) DescribeStackResources(*cloudformation.DescribeStackResourcesInput) (*cloudformation.DescribeStackResourcesOutput, error) {
+	t.operationChannel <- "DescribeStackResources"
+	return &cloudformation.DescribeStackResourcesOutput{}, nil
+}
+
+func (t failingWaitCfClient) WaitUntilStackDeleteComplete(*cloudformation.DescribeStacksInput) error {
+	t.operationChannel <- "WaitUntilStackDeleteComplete"
+	return t.waitErr
+}
+
+func (t failingWaitCfClient) DescribeStacks(*cloudformation.DescribeStacksInput) (*cloudformation.DescribeStacksOutput, error) {
+	t.operationChannel <- "DescribeStacks"
+	return t.describeOutput, t.describeErr
+}
+
+// TestDeleteCfStackWaiterFailure verifies that a failed wait for the stack deletion is returned without a panic,
+// also when the stack has no status reason or can't be described.
+func TestDeleteCfStackWaiterFailure(t *testing.T) {
+	waitErr := errors.New("waiter failed")
+	cases := []struct {
+		name           string
+		describeOutput *cloudformation.DescribeStacksOutput
+		describeErr    error
+		expectedErr    string
+	}{
+		{
+			name: "stack without status reason",
+			describeOutput: &cloudformation.DescribeStacksOutput{Stacks: []*cloudformation.Stack{
+				{StackName: aws.String("stack"), StackStatus: aws.String(cloudformation.StackStatusDeleteFailed)},
+			}},
+			expectedErr: "[AWS] Cloudformation stack: stack, region: eu-central-1, is in status DELETE_FAILED with reason: ",
+		},
+		{
+			name: "stack with status reason",
+			describeOutput: &cloudformation.DescribeStacksOutput{Stacks: []*cloudformation.Stack{
+				{StackName: aws.String("stack"), StackStatus: aws.String(cloudformation.StackStatusDeleteFailed), StackStatusReason: aws.String("vpc in use")},
+			}},
+			expectedErr: "[AWS] Cloudformation stack: stack, region: eu-central-1, is in status DELETE_FAILED with reason: vpc in use",
+		},
+		{name: "no stack is described", describeOutput: &cloudformation.DescribeStacksOutput{Stacks: []*cloudformation.Stack{}}, expectedErr: waitErr.Error()},
+		{name: "describe returns no output", expectedErr: waitErr.Error()},
+		{name: "describe fails", describeErr: errors.New("describe failed"), expectedErr: waitErr.Error()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			operationChannel := make(chan string, 16)
+			cf := failingWaitCfClient{
+				mockCfClient:   mockCfClient{operationChannel: operationChannel},
+				waitErr:        waitErr,
+				describeOutput: tc.describeOutput,
+				describeErr:    tc.describeErr,
+			}
+			stack := &types.Stack{CloudType: types.AWS, Name: "stack", Region: "eu-central-1", Metadata: map[string]string{METADATA_TYPE: TYPE_CF}}
+
+			err := deleteCfStack(cf, mockRdsClient{operationChannel: operationChannel}, mockEc2Client{operationChannel: operationChannel},
+				mockElbClient{operationChannel: operationChannel}, "eu-central-1", stack)
+
+			assert.EqualError(t, err, tc.expectedErr)
+			assert.Equal(t, []string{"DescribeStackResources", "DeleteStack", "WaitUntilStackDeleteComplete", "DescribeStacks"},
+				closeAndCollectOperations(operationChannel))
+		})
+	}
+}
+
+// failingDeleteVpcEc2Client is an EC2 client whose VPC deletion fails with deleteVpcErr.
+type failingDeleteVpcEc2Client struct {
+	mockEc2Client
+	deleteVpcErr error
+}
+
+func (t failingDeleteVpcEc2Client) DeleteVpc(input *ec2.DeleteVpcInput) (*ec2.DeleteVpcOutput, error) {
+	t.operationChannel <- "DeleteVpc:" + *input.VpcId
+	return nil, t.deleteVpcErr
+}
+
+// TestDeleteVpcWithDependenciesDeleteVpcFailure verifies that a failed VPC deletion is returned without a panic,
+// also when the error is not an AWS error, and that an already deleted VPC is not a failure.
+func TestDeleteVpcWithDependenciesDeleteVpcFailure(t *testing.T) {
+	cases := []struct {
+		name         string
+		deleteVpcErr error
+		expectedErr  bool
+	}{
+		{name: "non-AWS error", deleteVpcErr: errors.New("connection reset"), expectedErr: true},
+		{name: "AWS error", deleteVpcErr: awserr.New("DependencyViolation", "vpc has dependencies", nil), expectedErr: true},
+		{name: "VPC not found", deleteVpcErr: awserr.New("InvalidVpcID.NotFound", "vpc not found", nil)},
+		{name: "success"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			operationChannel := make(chan string, 64)
+			ec2Client := failingDeleteVpcEc2Client{mockEc2Client: mockEc2Client{operationChannel: operationChannel}, deleteVpcErr: tc.deleteVpcErr}
+
+			err := deleteVpcWithDependencies(ec2Client, "stack", "vpc-id", "eu-central-1")
+
+			if tc.expectedErr {
+				assert.Equal(t, tc.deleteVpcErr, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Contains(t, closeAndCollectOperations(operationChannel), "DeleteVpc:vpc-id")
+		})
+	}
+}
+
 func TestRemoveNativeStack(t *testing.T) {
 	operationChannel := make(chan string)
 

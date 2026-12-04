@@ -1116,11 +1116,13 @@ func deleteCfStack(cfClient cfClient, rdsClient rdsClient, ec2Client ec2Client, 
 	}
 	describeStacksInput := &cloudformation.DescribeStacksInput{StackName: &stack.Name}
 	if err := cfClient.WaitUntilStackDeleteComplete(describeStacksInput); err != nil {
-		if stacks, describeErr := cfClient.DescribeStacks(describeStacksInput); describeErr == nil && stacks.Stacks != nil {
-			cfStack := *stacks.Stacks[0]
-			err = fmt.Errorf("[AWS] Cloudformation stack: %s, region: %s, is in status %s with reason: %s", *cfStack.StackName, region, *cfStack.StackStatus, *cfStack.StackStatusReason)
-		} else {
+		stacks, describeErr := cfClient.DescribeStacks(describeStacksInput)
+		if describeErr != nil {
 			log.Warnf("[AWS] Failed to describe stack: %s, region: %s for status, err: %s", stack.Name, region, describeErr)
+		} else if stacks != nil && len(stacks.Stacks) > 0 {
+			cfStack := stacks.Stacks[0]
+			err = fmt.Errorf("[AWS] Cloudformation stack: %s, region: %s, is in status %s with reason: %s",
+				aws.StringValue(cfStack.StackName), region, aws.StringValue(cfStack.StackStatus), aws.StringValue(cfStack.StackStatusReason))
 		}
 		log.Errorf("[AWS] Failed to wait for delete complete of CloudFormation stack: %s, err: %s", stack.Name, err)
 		return err
@@ -1408,9 +1410,12 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 	_, err = ec2Client.DeleteVpc(&ec2.DeleteVpcInput{
 		VpcId: &vpcId,
 	})
-	if err != nil && err.(awserr.Error).Code() != "InvalidVpcID.NotFound" {
-		log.Errorf("[AWS] Failed to delete VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
-		return err
+	if err != nil {
+		// a VPC that is already gone is not a failure, any other error is, including one that is not an AWS error
+		if awsErr, ok := err.(awserr.Error); !ok || awsErr.Code() != "InvalidVpcID.NotFound" {
+			log.Errorf("[AWS] Failed to delete VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
+			return err
+		}
 	}
 
 	return nil

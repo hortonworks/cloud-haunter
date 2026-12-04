@@ -114,3 +114,41 @@ because Cost Explorer reports a tag with an empty value as a missing tag. The ac
 | -i       | Don't respect the ignore label                       |
 | -e       | For the owner tag exact matching is used instead of partial matches. |
 | -excludeAwsRegion | Region exclude for AWS only. Comma separated list of regions. |
+| -error-log-path | Path of the error log, the problems of the run are written to it. Missing directories are created. Default: `error.log` |
+
+## Error log and exit code
+
+A run does not fail when it cannot clean up, stop, terminate or notify about something. Such a problem is logged,
+written to the error log (`-error-log-path`, default `error.log`) and the run goes on. The reported problems are:
+- resources that could not be terminated (`TERMINATION`), cleaned up (`CLEANUP`) or stopped (`STOP`);
+- notification messages that could not be sent (`NOTIFICATION`);
+- costs that could not be fetched and budget reports that could not be sent (`BUDGET_NOTIFICATION`);
+- operations that continued with a partial result, e.g. stacks of AWS regions that could not be listed (`OPERATION`);
+- the fatal error that stopped the run, if any (`MAIN`).
+
+The file is truncated when the run starts and each problem is appended as soon as it happens, one line per problem in
+the order recorded (the order across clouds is not deterministic, because the clouds are handled concurrently):
+```
+2026-12-03T09:15:04Z [TERMINATION] [AWS] failed to terminate stacks: <provider error>
+2026-12-03T09:15:04Z [OPERATION] [GET_STACKS] Failed to collect stacks, continuing with the partial result: [AWS] ...
+2026-12-03T09:15:05Z [MAIN] Operation getStacks failed: ...
+```
+The time is in UTC, the cloud is left out when the problem is not tied to a single cloud, and newlines inside a
+message are replaced with `; `. At the end of the run the problems are printed again with a summary.
+
+Exit code `0` can still mean problems, so check the error log after every run. An empty error log means "no problems"
+**only when the exit code is `0`**. A crash (exit code `2`, e.g. a panic in a provider goroutine) can leave the file
+incomplete. An AWS region that permanently fails to be listed shows up on every run until it is fixed or excluded with
+`-excludeAwsRegion`.
+
+The run still exits with a non-zero code when it can't go on safely. Unless noted, the error is recorded in the
+error log as well:
+- invalid filter config or environment configuration, unknown operation, filter, action or cloud;
+- invalid flags (exit code `2`, not recorded, the error log is not open yet);
+- an empty or not writable error log path, at the start or at the end of the run (not recorded);
+- a provider that fails to initialise (exits non-zero, not recorded);
+- an operation that fails to collect a cloud's resources (not a partial result), because acting on an incomplete
+  inventory is unsafe;
+- a failing filter;
+- an action that doesn't support the item type (termination and cleanup);
+- output errors of the `json` and `report-cloud-items` actions.
