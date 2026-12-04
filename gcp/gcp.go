@@ -690,12 +690,14 @@ func (p gcpProvider) terminateInstancesAndDbInStack(stack *types.Stack, errChan 
 		close(resultChan)
 	}()
 
+	// drain every result, an early return would leave the remaining deletions blocked on resultChan and sending on errChan after it is closed
+	allSucceeded := true
 	for success := range resultChan {
 		if !success {
-			return false
+			allSucceeded = false
 		}
 	}
-	return true
+	return allSucceeded
 }
 
 func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack, errChan chan error) {

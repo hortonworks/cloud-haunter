@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -75,6 +76,7 @@ func TestChainBudgetReminder(t *testing.T) {
 		FilterConfig:        loadInlineConfig(t, "excludeInstance:\n  aws:\n    owners:\n      - infra-owner\n"),
 		CloudProviders:      testutil.CostRegistry(map[types.CloudType]types.CloudProvider{types.AWS: awsFake, types.AZURE: azureFake}),
 		Dispatchers:         map[string]types.Dispatcher{"capturing": dispatcher},
+		ErrorLog:            types.NewErrorLog(&bytes.Buffer{}),
 	}
 	filters := []types.Filter{filter.NewIgnored(cfg), filter.NewLongRunning(cfg), filter.NewNoMatch(cfg)}
 	filterNames := []types.FilterType{types.IgnoredFilter, types.LongRunningFilter, types.NoMatchFilter}

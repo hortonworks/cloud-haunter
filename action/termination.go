@@ -63,8 +63,8 @@ func (a terminationAction) Execute(op types.OpType, filters []types.FilterType, 
 				if len(errs) != 0 {
 					for _, err := range errs {
 						log.Errorf("[TERMINATION] Failed to terminate %ss on %s, err: %s", item.GetType(), cType, err.Error())
+						a.cfg.ErrorLog.Add("TERMINATION", cType, fmt.Errorf("failed to terminate %ss: %w", item.GetType(), err))
 					}
-					errChan <- fmt.Errorf("[TERMINATION] failed to terminate %ss on %s", item.GetType(), cType)
 				}
 			}
 		}(t, p())

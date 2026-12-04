@@ -1,7 +1,6 @@
 package action
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -35,27 +34,20 @@ func (s stopAction) Execute(_ types.OpType, _ []types.FilterType, items []types.
 	}
 
 	wg := sync.WaitGroup{}
-	errChan := make(chan error, len(instancesPerCloud)+len(databasesPerCloud))
 	if len(instancesPerCloud) > 0 {
 		wg.Add(len(instancesPerCloud))
-		stopInstances(s.cfg.CloudProviders, instancesPerCloud, &wg, errChan)
+		stopInstances(s.cfg.CloudProviders, s.cfg.ErrorLog, instancesPerCloud, &wg)
 	}
 	if len(databasesPerCloud) > 0 {
 		wg.Add(len(databasesPerCloud))
-		stopDatabases(s.cfg.CloudProviders, databasesPerCloud, &wg, errChan)
+		stopDatabases(s.cfg.CloudProviders, s.cfg.ErrorLog, databasesPerCloud, &wg)
 	}
 
 	wg.Wait()
-	close(errChan)
-
-	var errs []error
-	for err := range errChan {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
-func stopInstances(providers map[types.CloudType]func() types.CloudProvider, instancesPerCloud map[types.CloudType][]*types.Instance, wg *sync.WaitGroup, errChan chan<- error) {
+func stopInstances(providers map[types.CloudType]func() types.CloudProvider, errorLog *types.ErrorLog, instancesPerCloud map[types.CloudType][]*types.Instance, wg *sync.WaitGroup) {
 	for cloud, instances := range instancesPerCloud {
 		go func(cloud types.CloudType, instances []*types.Instance) {
 			defer wg.Done()
@@ -63,14 +55,14 @@ func stopInstances(providers map[types.CloudType]func() types.CloudProvider, ins
 			if errs := providers[cloud]().StopInstances(types.NewInstanceContainer(instances)); len(errs) != 0 {
 				for _, err := range errs {
 					log.Errorf("[STOP] Failed to stop instances on cloud: %s, err: %s", cloud, err.Error())
+					errorLog.Add("STOP", cloud, fmt.Errorf("failed to stop instances: %w", err))
 				}
-				errChan <- fmt.Errorf("[STOP] failed to stop instances on cloud: %s", cloud)
 			}
 		}(cloud, instances)
 	}
 }
 
-func stopDatabases(providers map[types.CloudType]func() types.CloudProvider, databasesPerCloud map[types.CloudType][]*types.Database, wg *sync.WaitGroup, errChan chan<- error) {
+func stopDatabases(providers map[types.CloudType]func() types.CloudProvider, errorLog *types.ErrorLog, databasesPerCloud map[types.CloudType][]*types.Database, wg *sync.WaitGroup) {
 	for cloud, databases := range databasesPerCloud {
 		go func(cloud types.CloudType, databases []*types.Database) {
 			defer wg.Done()
@@ -78,8 +70,8 @@ func stopDatabases(providers map[types.CloudType]func() types.CloudProvider, dat
 			if errs := providers[cloud]().StopDatabases(types.NewDatabaseContainer(databases)); len(errs) != 0 {
 				for _, err := range errs {
 					log.Errorf("[STOP] Failed to stop databases on cloud: %s, err: %s", cloud, err.Error())
+					errorLog.Add("STOP", cloud, fmt.Errorf("failed to stop databases: %w", err))
 				}
-				errChan <- fmt.Errorf("[STOP] failed to stop databases on cloud: %s", cloud)
 			}
 		}(cloud, databases)
 	}

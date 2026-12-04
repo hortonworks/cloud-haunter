@@ -71,11 +71,12 @@ func TestTerminationReturnsErrorOnUnsupportedType(t *testing.T) {
 	})
 
 	assert.Error(t, err)
+	assert.Empty(t, recordedProblems(cfg), "an unsupported type is fatal, not a recorded problem")
 }
 
-// TestTerminationReturnsErrorOnProviderFailure verifies a provider error is
-// aggregated and returned instead of crashing the process.
-func TestTerminationReturnsErrorOnProviderFailure(t *testing.T) {
+// TestTerminationRecordsProviderFailure verifies a provider error does not fail
+// the action but is recorded in the error log.
+func TestTerminationRecordsProviderFailure(t *testing.T) {
 	t.Parallel()
 	mock := newMockProvider()
 	mock.opErr = []error{errors.New("boom")}
@@ -85,5 +86,49 @@ func TestTerminationReturnsErrorOnProviderFailure(t *testing.T) {
 		&types.Instance{CloudType: types.AWS},
 	})
 
-	assert.Error(t, err)
+	assert.NoError(t, err)
+	assert.Equal(t, []types.Problem{
+		{Source: "TERMINATION", Cloud: types.AWS, Message: "failed to terminate instances: boom"},
+	}, recordedProblems(cfg))
+}
+
+// TestTerminationContinuesWithTheOtherCloudsOnProviderFailure verifies that a
+// failing cloud does not stop the termination on the other clouds and that only
+// the failing cloud is recorded.
+func TestTerminationContinuesWithTheOtherCloudsOnProviderFailure(t *testing.T) {
+	t.Parallel()
+	failing := newMockProvider()
+	failing.opErr = []error{errors.New("boom")}
+	healthy := newMockProvider()
+	cfg := providerCfg(map[types.CloudType]*mockProvider{types.AWS: failing, types.GCP: healthy})
+
+	err := terminationAction{cfg}.Execute(types.Instances, nil, []types.CloudItem{
+		&types.Instance{CloudType: types.AWS},
+		&types.Instance{CloudType: types.GCP},
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, 1, healthy.terminateInstances, "the healthy cloud is still terminated")
+	assert.Equal(t, []types.Problem{
+		{Source: "TERMINATION", Cloud: types.AWS, Message: "failed to terminate instances: boom"},
+	}, recordedProblems(cfg))
+}
+
+// TestTerminationRecordsEveryProviderError verifies each error returned by the
+// provider is recorded as a separate problem.
+func TestTerminationRecordsEveryProviderError(t *testing.T) {
+	t.Parallel()
+	mock := newMockProvider()
+	mock.opErr = []error{errors.New("first"), errors.New("second")}
+	cfg := providerCfg(map[types.CloudType]*mockProvider{types.AWS: mock})
+
+	err := terminationAction{cfg}.Execute(types.Stacks, nil, []types.CloudItem{
+		&types.Stack{CloudType: types.AWS},
+	})
+
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []types.Problem{
+		{Source: "TERMINATION", Cloud: types.AWS, Message: "failed to terminate stacks: first"},
+		{Source: "TERMINATION", Cloud: types.AWS, Message: "failed to terminate stacks: second"},
+	}, recordedProblems(cfg))
 }

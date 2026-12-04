@@ -53,8 +53,8 @@ func (a cleanupAction) Execute(op types.OpType, filters []types.FilterType, item
 				if len(errs) != 0 {
 					for _, err := range errs {
 						log.Errorf("[CLEANUP] Failed to clean up %ss on %s, err: %s", item.GetType(), cType, err.Error())
+						a.cfg.ErrorLog.Add("CLEANUP", cType, fmt.Errorf("failed to clean up %ss: %w", item.GetType(), err))
 					}
-					errChan <- fmt.Errorf("[CLEANUP] failed to clean up %ss on %s", item.GetType(), cType)
 				}
 			}
 		}(t, p())

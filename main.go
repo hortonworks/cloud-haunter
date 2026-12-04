@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -25,10 +27,12 @@ import (
 var Version string
 
 func main() {
+	// Declared before the deferred recover, so a panic is recorded once the error log is open.
+	var errorLog *types.ErrorLog
+	var errorLogFile *os.File
 	defer func() {
 		if r := recover(); r != nil {
-			log.Error(r)
-			os.Exit(1)
+			exitWithError(errorLog, errorLogFile, fmt.Errorf("%v", r))
 		}
 	}()
 
@@ -43,8 +47,18 @@ func main() {
 	ignoreLabelDisabled := flag.Bool("i", false, "disable ignore label")
 	exactMatchOwner := flag.Bool("e", false, "exact match owner")
 	excludedAwsRegions := flag.String("excludeAwsRegion", "", "comma separated list of AWS regions to exclude")
+	errorLogPath := flag.String("error-log-path", "error.log", "path of the error log, the problems of the run are written to it")
 
 	flag.Parse()
+
+	if !*help {
+		file, err := openErrorLog(*errorLogPath)
+		if err != nil {
+			exitWithError(nil, nil, fmt.Errorf("Failed to open the error log: %w", err))
+		}
+		errorLogFile = file
+		errorLog = types.NewErrorLog(file)
+	}
 
 	awsExcludedRegions := parseRegionsStr(*excludedAwsRegions)
 
@@ -62,7 +76,7 @@ func main() {
 			log.Warnf("[UTIL] Failed to load %s as V1 filter config, trying as V2. Error: %s", *filterConfigLoc, err.Error())
 			filterConfig, err = utils.LoadFilterConfigV2(*filterConfigLoc)
 			if err != nil {
-				panic("Unable to parse filter configuration: " + err.Error())
+				exitWithError(errorLog, errorLogFile, fmt.Errorf("Unable to parse filter configuration: %w", err))
 			}
 		}
 	}
@@ -78,9 +92,10 @@ func main() {
 		AwsExcludedRegions:    awsExcludedRegions,
 		CloudProviders:        make(map[types.CloudType]func() types.CloudProvider),
 		Dispatchers:           make(map[string]types.Dispatcher),
+		ErrorLog:              errorLog,
 	}
 	if err := cfg.LoadEnv(); err != nil {
-		log.Fatalf("[MAIN] Invalid configuration: %s", err.Error())
+		exitWithError(errorLog, errorLogFile, fmt.Errorf("Invalid configuration: %w", err))
 	}
 	operations, filters, actions := registerComponents(cfg)
 
@@ -97,12 +112,12 @@ func main() {
 		}
 	}
 	if op == nil {
-		panic("Operation is not found.")
+		exitWithError(errorLog, errorLogFile, errors.New("Operation is not found."))
 	}
 
 	matchedFilters, filterNames, err := selectFilters(filters, *filterTypes)
 	if err != nil {
-		panic(err.Error())
+		exitWithError(errorLog, errorLogFile, err)
 	}
 
 	var action types.Action
@@ -113,7 +128,7 @@ func main() {
 		}
 	}
 	if action == nil {
-		panic("Action is not found.")
+		exitWithError(errorLog, errorLogFile, errors.New("Action is not found."))
 	}
 
 	var clouds []types.CloudType
@@ -127,23 +142,88 @@ func main() {
 		}
 	}
 	if len(clouds) == 0 {
-		panic("Cloud provider not found.")
+		exitWithError(errorLog, errorLogFile, errors.New("Cloud provider not found."))
 	}
 
 	items, err := operations[*op].Execute(clouds)
 	if err != nil {
-		log.Fatalf("[MAIN] Operation %s failed: %s", op.String(), err.Error())
+		exitWithError(errorLog, errorLogFile, fmt.Errorf("Operation %s failed: %w", op.String(), err))
 	}
 	for _, filter := range matchedFilters {
 		items, err = filter.Execute(items)
 		if err != nil {
-			log.Fatalf("[MAIN] Filter failed: %s", err.Error())
+			exitWithError(errorLog, errorLogFile, fmt.Errorf("Filter failed: %w", err))
 		}
 	}
 	if err := action.Execute(*op, filterNames, items); err != nil {
-		log.Fatalf("[MAIN] Action %s failed: %s", *actionType, err.Error())
+		exitWithError(errorLog, errorLogFile, fmt.Errorf("Action %s failed: %w", *actionType, err))
 	}
-	log.Info("Action completed.")
+	if err := finishErrorLog(errorLog, errorLogFile, *errorLogPath); err != nil {
+		// The file is closed and possibly incomplete, so the error can only go to the console.
+		exitWithError(nil, nil, err)
+	}
+}
+
+// openErrorLog creates (or truncates) the error log at path, creating its parent directories. Truncating makes sure a
+// run never leaves the problems of an earlier run behind. An empty path is an error.
+func openErrorLog(path string) (*os.File, error) {
+	if path == "" {
+		return nil, errors.New("the error log path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create the directory of the error log %s: %w", path, err)
+	}
+	file, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the error log %s: %w", path, err)
+	}
+	return file, nil
+}
+
+// exitWithError reports the unrecoverable err and exits 1. It is used instead of log.Fatalf, which would skip the
+// deferred functions. errorLog and file may be nil when the error log is not open (yet).
+func exitWithError(errorLog *types.ErrorLog, file *os.File, err error) {
+	reportFatalError(errorLog, file, err)
+	os.Exit(1)
+}
+
+// reportFatalError is the testable part of exitWithError: it logs err, records it as a "MAIN" problem when the error
+// log exists and closes the file when it is open.
+func reportFatalError(errorLog *types.ErrorLog, file *os.File, err error) {
+	log.Errorf("[MAIN] %s", err.Error())
+	if errorLog != nil {
+		errorLog.Add("MAIN", "", err)
+	}
+	if file != nil {
+		if closeErr := file.Close(); closeErr != nil {
+			log.Errorf("[MAIN] Failed to close the error log: %s", closeErr.Error())
+		}
+	}
+}
+
+// finishErrorLog closes the error log file after a successful action and prints the recorded problems with a summary
+// to the console. It returns an error when the file could not be written or closed, because the error log is
+// incomplete then; the problems are already on the console at that point.
+func finishErrorLog(errorLog *types.ErrorLog, file *os.File, path string) error {
+	closeErr := file.Close()
+
+	problems := errorLog.Problems()
+	for _, p := range problems {
+		log.Warn(types.FormatProblem(p))
+	}
+	if len(problems) > 0 {
+		log.Warnf("[MAIN] Action completed with %d problem(s), see %s", len(problems), path)
+	} else {
+		log.Info("Action completed.")
+	}
+
+	if err := errorLog.Err(); err != nil {
+		return fmt.Errorf("failed to write the error log %s: %w", path, err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close the error log %s: %w", path, closeErr)
+	}
+	return nil
 }
 
 // selectFilters returns the filters named in the comma separated list, in the given order. Names are trimmed and
@@ -266,6 +346,7 @@ OPERATIONS:`)
 	println("DISABLE_IGNORE_LABEL:\n\t-i")
 	println("EXACT_MATCH_OWNERS:\n\t-e")
 	println("EXCLUDE AWS REGIONS:\n\t-excludeAwsRegion")
+	println("ERROR LOG:\n\t-error-log-path=/location/of/error.log (default: error.log)")
 	println("HELP:\n\t-h")
 }
 

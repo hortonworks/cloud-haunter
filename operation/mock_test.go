@@ -1,6 +1,8 @@
 package operation
 
 import (
+	"bytes"
+
 	"github.com/hortonworks/cloud-haunter/config"
 	"github.com/hortonworks/cloud-haunter/types"
 )
@@ -65,7 +67,7 @@ func providerRegistry(providers map[types.CloudType]types.CloudProvider) map[typ
 }
 
 // providerCfg builds a config whose CloudProviders registry returns the given
-// provider per cloud type.
+// provider per cloud type. Its ErrorLog writes to a discarded buffer.
 func providerCfg(providers map[types.CloudType]types.CloudProvider) *config.Config {
-	return &config.Config{CloudProviders: providerRegistry(providers)}
+	return &config.Config{CloudProviders: providerRegistry(providers), ErrorLog: types.NewErrorLog(&bytes.Buffer{})}
 }

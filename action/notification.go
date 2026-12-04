@@ -1,6 +1,7 @@
 package action
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/hortonworks/cloud-haunter/config"
@@ -30,6 +31,7 @@ func (a notificationAction) Execute(op types.OpType, filters []types.FilterType,
 
 				if err := dispatcher.Send(op, filters, items); err != nil {
 					log.Errorf("[%s] Failed to send message, err: %s", name, err.Error())
+					a.cfg.ErrorLog.Add("NOTIFICATION", "", fmt.Errorf("%s failed to send the message: %w", name, err))
 				}
 			}(n, d)
 		}

@@ -49,8 +49,8 @@ func withCloudPrefix(cloud types.CloudType, err error) error {
 // wait collects the items of every provider. If any provider failed, it returns every error and no items, so an
 // action is never run on an inventory that silently misses a provider. A provider that does not support the operation
 // has not failed, its error is only logged. A provider that returned a partial result (e.g. some AWS regions failed)
-// has not failed either, its error is logged and its items are kept.
-func wait(itemsChan chan []types.CloudItem, errChan chan error, errorMsg string) ([]types.CloudItem, error) {
+// has not failed either, its error is logged, recorded in errorLog and its items are kept.
+func wait(itemsChan chan []types.CloudItem, errChan chan error, errorMsg string, errorLog *types.ErrorLog) ([]types.CloudItem, error) {
 	allItems := make([]types.CloudItem, 0)
 	var errs []error
 	// collect closes both channels once every provider has finished. Keep reading
@@ -76,6 +76,7 @@ func wait(itemsChan chan []types.CloudItem, errChan chan error, errorMsg string)
 			}
 			if errors.Is(err, types.ErrPartialResult) {
 				log.Errorf("%s, continuing with the partial result: %s", errorMsg, err.Error())
+				errorLog.Add("OPERATION", "", fmt.Errorf("%s, continuing with the partial result: %w", errorMsg, err))
 				continue
 			}
 			errs = append(errs, err)
