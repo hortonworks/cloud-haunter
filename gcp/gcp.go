@@ -375,7 +375,7 @@ func (p gcpProvider) DeleteDisks(disks *types.DiskContainer) []error {
 
 				if err := p.doAndPollComputeCall(p.computeClient.Disks.Delete(p.projectID, zone, disk.Name)); err != nil {
 					log.Errorf("[GCP] Failed to delete disk %s, err: %s", disk.Name, err)
-					errChan <- err
+					errChan <- fmt.Errorf("failed to delete disk %s in zone %s: %w", disk.Name, zone, err)
 				}
 			}
 		}(d)
@@ -662,7 +662,7 @@ func (p gcpProvider) terminateInstancesAndDbInStack(stack *types.Stack, errChan 
 			err := p.doAndPollComputeCall(p.computeClient.Instances.Delete(p.projectID, zone, instanceName))
 			if err != nil {
 				log.Errorf("[GCP] Failed to terminate instance %s of stack %s, err: %s", instanceName, stack.Name, err)
-				errChan <- err
+				errChan <- fmt.Errorf("failed to terminate instance %s in zone %s of stack %s: %w", instanceName, zone, stack.Name, err)
 			}
 			resultChan <- err == nil
 		}(i, zone)
@@ -679,7 +679,7 @@ func (p gcpProvider) terminateInstancesAndDbInStack(stack *types.Stack, errChan 
 			err := p.doAndPollSqlCall(p.sqlClient.Instances.Delete(p.projectID, dbName))
 			if err != nil {
 				log.Errorf("[GCP] Failed to terminate db %s of stack %s, err: %s", dbName, stack.Name, err)
-				errChan <- err
+				errChan <- fmt.Errorf("failed to terminate database %s of stack %s: %w", dbName, stack.Name, err)
 			}
 			resultChan <- err == nil
 		}(database)
@@ -690,12 +690,14 @@ func (p gcpProvider) terminateInstancesAndDbInStack(stack *types.Stack, errChan 
 		close(resultChan)
 	}()
 
+	// drain every result, an early return would leave the remaining deletions blocked on resultChan and sending on errChan after it is closed
+	allSucceeded := true
 	for success := range resultChan {
 		if !success {
-			return false
+			allSucceeded = false
 		}
 	}
-	return true
+	return allSucceeded
 }
 
 func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack, errChan chan error) {
@@ -715,7 +717,7 @@ func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack,
 
 			if err := p.doAndPollComputeCall(p.computeClient.Addresses.Delete(p.projectID, region, ip)); err != nil {
 				log.Errorf("[GCP] Failed to terminate ip %s of stack %s, err: %s", ip, stack.Name, err)
-				errChan <- err
+				errChan <- fmt.Errorf("failed to delete IP %s in region %s of stack %s: %w", ip, region, stack.Name, err)
 			}
 		}(i, stack.Region)
 	}
@@ -736,8 +738,8 @@ func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack,
 
 				err := p.doAndPollComputeCall(p.computeClient.Firewalls.Delete(p.projectID, firewallName))
 				if err != nil {
-					log.Errorf("[GCP] Failed to delete firewall %s, skipping network delete", firewallName)
-					errChan <- err
+					log.Errorf("[GCP] Failed to delete firewall %s of stack %s, err: %s", firewallName, stack.Name, err)
+					errChan <- fmt.Errorf("failed to delete firewall %s of stack %s: %w", firewallName, stack.Name, err)
 					return
 				}
 			}(firewallName)
@@ -751,7 +753,7 @@ func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack,
 					err := p.doAndPollComputeCall(p.computeClient.Subnetworks.Delete(p.projectID, region, subnetName))
 					if err != nil {
 						log.Errorf("[GCP] Failed to terminate subnet %s of stack %s, err: %s", subnetName, stack.Name, err)
-						errChan <- err
+						errChan <- fmt.Errorf("failed to delete subnet %s in region %s of stack %s: %w", subnetName, region, stack.Name, err)
 					}
 				}(s, stack.Region)
 			}
@@ -763,7 +765,7 @@ func (p gcpProvider) terminateNetworkRelatedResourcesInStack(stack *types.Stack,
 			err := p.doAndPollComputeCall(p.computeClient.Networks.Delete(p.projectID, networkName))
 			if err != nil {
 				log.Errorf("[GCP] Failed to terminate network %s of stack %s, err: %s", networkName, stack.Name, err)
-				errChan <- err
+				errChan <- fmt.Errorf("failed to delete network %s of stack %s: %w", networkName, stack.Name, err)
 			}
 		}(network, firewall, subnets)
 	}
@@ -877,7 +879,7 @@ func (p gcpProvider) StopInstances(instances *types.InstanceContainer) []error {
 
 				if err := p.doAndPollComputeCall(p.computeClient.Instances.Stop(p.projectID, zone, instance.Name).DiscardLocalSsd(true)); err != nil {
 					log.Errorf("[GCP] Failed to stop instance %s, err: %s", instance.Name, err)
-					errChan <- err
+					errChan <- fmt.Errorf("failed to stop instance %s in zone %s: %w", instance.Name, zone, err)
 				}
 			}
 		}(i)
@@ -919,7 +921,7 @@ func (p gcpProvider) StopDatabases(databases *types.DatabaseContainer) []error {
 				log.Infof("[GCP] Sending request to stop instance %s", database.Name)
 
 				if _, err := p.sqlClient.Instances.Patch(p.projectID, database.Name, stopRequest).Do(); err != nil {
-					errChan <- err
+					errChan <- logError(fmt.Errorf("failed to stop database %s: %w", database.Name, err))
 				}
 			}
 		}(db)
@@ -969,7 +971,7 @@ func (p gcpProvider) DeleteDatabases(databases *types.DatabaseContainer) []error
 				err := p.doAndPollSqlCall(p.sqlClient.Instances.Delete(p.projectID, database.Name))
 				if err != nil {
 					log.Errorf("[GCP] Failed to delete db %s, err: %s", database.Name, err)
-					errChan <- err
+					errChan <- fmt.Errorf("failed to delete database %s: %w", database.Name, err)
 				}
 			}
 		}(database)
@@ -1060,7 +1062,7 @@ func deleteImages(getAggregator func(string) imageDeleteAggregator, images []*ty
 				_, err := getAggregator(ID).Do()
 				if err != nil {
 					log.Errorf("[GCP] Unable to delete image: %s because: %s", ID, err.Error())
-					errChan <- errors.New(ID)
+					errChan <- fmt.Errorf("failed to delete image %s: %w", ID, err)
 				}
 			}
 		}()
@@ -1298,19 +1300,24 @@ func (p gcpProvider) DeleteAlerts(*types.AlertContainer) []error {
 	return []error{errors.New("[GCP] Deleting alerts is not supported yet")}
 }
 
+// logError logs err at the place it happens and returns it. The action logs the returned errors only when the whole
+// batch has finished, so without this line a run that is cancelled in the meantime would lose the failure.
+func logError(err error) error {
+	log.Errorf("[GCP] %s", err)
+	return err
+}
+
 func (p gcpProvider) GetStorages() ([]*types.Storage, error) {
 	log.Infof("[GCP] GetStorages")
 	bucketIt := p.storageClient.Buckets(context.Background(), p.projectID)
 	storages := []*types.Storage{}
-	var err error = nil
 	for {
 		bucketAttrib, err := bucketIt.Next()
 		if err == iterator.Done {
 			break
 		} else if err != nil {
-			// TODO: Handle error.
-			log.Errorf("[GCP] failed to retrieve bucket items error: %v", err)
-			break
+			// an incomplete bucket list is not returned, so cleanup never runs on an inventory that silently misses buckets
+			return nil, fmt.Errorf("[GCP] failed to list the buckets of project %s: %w", p.projectID, err)
 		}
 		storage := &types.Storage{
 			Name:      bucketAttrib.Name,
@@ -1323,7 +1330,7 @@ func (p gcpProvider) GetStorages() ([]*types.Storage, error) {
 		storages = append(storages, storage)
 		log.Debugf("[GCP] Storage: %v, CreationTimeStamp: %s", storage, bucketAttrib.Created)
 	}
-	return storages, err
+	return storages, nil
 }
 
 func (p gcpProvider) CleanupStorages(storageContainer *types.StorageContainer, retentionDays int) []error {
@@ -1352,13 +1359,13 @@ func (p gcpProvider) CleanupStorages(storageContainer *types.StorageContainer, r
 				bucketHandle := storageClient.Bucket(bucketName)
 				objectsIterator := bucketHandle.Objects(ctxbg, nil)
 				var objectAttribsList []*storage.ObjectAttrs
+				var listErr error
 				for {
 					objectAttribs, err := objectsIterator.Next()
 					if err == iterator.Done {
 						break
 					} else if err != nil {
-						log.Errorf("[GCP] Failed to retrieve objects in bucket: %s", bucketName)
-						errChan <- err
+						listErr = err
 						break
 					}
 					if objectAttribs != nil {
@@ -1369,6 +1376,11 @@ func (p gcpProvider) CleanupStorages(storageContainer *types.StorageContainer, r
 					pageCounter++
 				}
 
+				if listErr != nil {
+					log.Errorf("[GCP] Failed to retrieve objects in bucket: %s, skipping its cleanup, err: %s", bucketName, listErr)
+					errChan <- fmt.Errorf("failed to clean up bucket %s, its objects could not be listed: %w", bucketName, listErr)
+					continue
+				}
 				log.Debugf("[GCP] Total number of collected objects: %d", len(objectAttribsList))
 				for _, objectAttrib := range objectAttribsList {
 					if objectAttrib.Updated.Before(retentionTime) {
@@ -1379,7 +1391,7 @@ func (p gcpProvider) CleanupStorages(storageContainer *types.StorageContainer, r
 						}
 						err := storageClient.Bucket(objectAttrib.Bucket).Object(objectAttrib.Name).Delete(ctxbg)
 						if err != nil {
-							errChan <- err
+							errChan <- logError(fmt.Errorf("failed to delete object %s in bucket %s: %w", objectAttrib.Name, objectAttrib.Bucket, err))
 						} else {
 							cleanedUpStorage += int64(objectAttrib.Size)
 						}
@@ -1392,7 +1404,7 @@ func (p gcpProvider) CleanupStorages(storageContainer *types.StorageContainer, r
 					if !p.cfg.DryRun {
 						err := storageClient.Bucket(bucketName).Delete(context.Background())
 						if err != nil {
-							errChan <- err
+							errChan <- logError(fmt.Errorf("failed to delete bucket %s: %w", bucketName, err))
 						}
 					}
 				}

@@ -114,3 +114,17 @@ because Cost Explorer reports a tag with an empty value as a missing tag. The ac
 | -i       | Don't respect the ignore label                       |
 | -e       | For the owner tag exact matching is used instead of partial matches. |
 | -excludeAwsRegion | Region exclude for AWS only. Comma separated list of regions. |
+| -logFile | File the log of the run is written to, in addition to the console (default: `run.log`, empty disables it). The file is truncated at the start of the run. A crash is written to it as well. |
+
+## Log file and exit code
+
+The log is written to the log file as well as to the console (`-logFile`, default: `run.log` in the working
+directory; `-logFile=` disables it). The file is truncated at the start of the run, so it holds the log of the last run
+only; `-h` leaves it untouched. If the file can't be created, a warning is logged and the run goes on, logging to the
+console only. Runs that share a working directory need different `-logFile` values, otherwise each run overwrites the
+log of the previous one.
+
+A failure to terminate, stop, clean up or delete a resource, or to send a notification or a budget report, doesn't stop
+the action: the other resources, clouds and dispatchers are still processed, and the failures are logged at `error`
+level. Once the action has finished, the run exits with 1. A crash (a runtime panic) is written to the log file too, with
+its stack trace: the run exits with 1 when it happens in the main goroutine, and with 2 in any other goroutine.

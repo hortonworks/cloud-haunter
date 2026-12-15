@@ -3,7 +3,10 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -27,7 +30,7 @@ var Version string
 func main() {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Error(r)
+			reportPanic(r)
 			os.Exit(1)
 		}
 	}()
@@ -43,8 +46,17 @@ func main() {
 	ignoreLabelDisabled := flag.Bool("i", false, "disable ignore label")
 	exactMatchOwner := flag.Bool("e", false, "exact match owner")
 	excludedAwsRegions := flag.String("excludeAwsRegion", "", "comma separated list of AWS regions to exclude")
+	logFilePath := flag.String("logFile", "run.log", "file the log of the run is written to, in addition to the console; empty disables it")
 
 	flag.Parse()
+
+	// -h does not run anything, so it keeps the log of the previous run
+	if !*help && *logFilePath != "" {
+		// the log file is an extra, the run goes on with the console only
+		if err := logToFile(*logFilePath); err != nil {
+			log.Warnf("[MAIN] Failed to open the log file %s, logging to the console only: %s", *logFilePath, err.Error())
+		}
+	}
 
 	awsExcludedRegions := parseRegionsStr(*excludedAwsRegions)
 
@@ -144,6 +156,36 @@ func main() {
 		log.Fatalf("[MAIN] Action %s failed: %s", *actionType, err.Error())
 	}
 	log.Info("Action completed.")
+}
+
+// reportPanic logs a panic recovered in main. A runtime error (e.g. a nil dereference) is a bug, so its stack trace is
+// written after it, raw, because logrus would quote the multi-line trace into a single line. The other panics are usage
+// errors, e.g. an unknown operation, and are logged without a trace.
+func reportPanic(r any) {
+	log.Error(r)
+	if _, isBug := r.(runtime.Error); isBug {
+		_, _ = log.StandardLogger().Out.Write(debug.Stack())
+	}
+}
+
+// logToFile writes the log to the file at path as well as to stderr. The file is truncated, so it holds the log of
+// this run only. A crash (an unrecovered panic in any goroutine) is written to the file too, so the file shows why a
+// run stopped. Writes to the file are not buffered, so nothing is lost when the run exits through os.Exit.
+// Colors are disabled, so the file has no escape codes; the console gets the same plain lines.
+func logToFile(path string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := debug.SetCrashOutput(file, debug.CrashOptions{}); err != nil {
+		_ = file.Close()
+		return err
+	}
+	log.SetFormatter(&log.TextFormatter{DisableColors: true})
+	// the console comes first: io.MultiWriter stops at the first failing writer, so a file that can't be written
+	// (e.g. disk full) doesn't blank the console; a broken stderr pipe ends the process anyway (SIGPIPE)
+	log.SetOutput(io.MultiWriter(os.Stderr, file))
+	return nil
 }
 
 // selectFilters returns the filters named in the comma separated list, in the given order. Names are trimmed and
@@ -266,6 +308,7 @@ OPERATIONS:`)
 	println("DISABLE_IGNORE_LABEL:\n\t-i")
 	println("EXACT_MATCH_OWNERS:\n\t-e")
 	println("EXCLUDE AWS REGIONS:\n\t-excludeAwsRegion")
+	println("LOG FILE (default: run.log, empty disables it):\n\t-logFile=/location/of/run.log")
 	println("HELP:\n\t-h")
 }
 
