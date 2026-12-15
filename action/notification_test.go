@@ -66,15 +66,30 @@ func TestNotificationFansOutToAllDispatchers(t *testing.T) {
 	assert.Equal(t, 1, b.calls)
 }
 
-// TestNotificationToleratesDispatcherError verifies a dispatcher error is logged
-// rather than propagated (Execute must not panic).
-func TestNotificationToleratesDispatcherError(t *testing.T) {
+// TestNotificationReportsDispatcherErrorAfterEveryDispatcherRan verifies that a failing dispatcher does not stop the
+// others, and that its error is returned once every dispatcher has finished.
+func TestNotificationReportsDispatcherErrorAfterEveryDispatcherRan(t *testing.T) {
 	t.Parallel()
-	mock := &mockDispatcher{err: errors.New("boom")}
-	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"mock": mock}}
+	failing := &mockDispatcher{err: errors.New("boom")}
+	healthy := &mockDispatcher{}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"failing": failing, "healthy": healthy}}
 
 	err := notificationAction{cfg}.Execute(types.Instances, nil, []types.CloudItem{types.Access{}})
 
-	assert.NoError(t, err)
-	assert.Equal(t, 1, mock.calls)
+	assert.EqualError(t, err, "[NOTIFICATION] failed to send message with failing: boom")
+	assert.Equal(t, 1, failing.calls)
+	assert.Equal(t, 1, healthy.calls)
+}
+
+// TestNotificationReportsEveryDispatcherError verifies that the errors of every failing dispatcher are returned.
+func TestNotificationReportsEveryDispatcherError(t *testing.T) {
+	t.Parallel()
+	a := &mockDispatcher{err: errors.New("boom a")}
+	b := &mockDispatcher{err: errors.New("boom b")}
+	cfg := &config.Config{Dispatchers: map[string]types.Dispatcher{"a": a, "b": b}}
+
+	err := notificationAction{cfg}.Execute(types.Instances, nil, []types.CloudItem{types.Access{}})
+
+	assert.ErrorContains(t, err, "[NOTIFICATION] failed to send message with a: boom a")
+	assert.ErrorContains(t, err, "[NOTIFICATION] failed to send message with b: boom b")
 }

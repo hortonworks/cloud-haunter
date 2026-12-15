@@ -474,7 +474,7 @@ func (p awsProvider) DeleteDatabases(databases *types.DatabaseContainer) []error
 					if _, err := p.rdsClients[region].DeleteDBInstance(&rds.DeleteDBInstanceInput{
 						DBInstanceIdentifier: &db.Name,
 					}); err != nil {
-						errChan <- err
+						errChan <- logError(fmt.Errorf("failed to delete database %s in region %s: %w", db.Name, region, err))
 					}
 				}
 			}
@@ -599,7 +599,7 @@ func terminateInstances(cfg *config.Config, ec2Clients map[string]ec2Client, ins
 				})
 				if err != nil {
 					log.Errorf("[AWS] Failed to terminate instances: %v, err: %s", instanceIdsChunk, err)
-					errChan <- err
+					errChan <- fmt.Errorf("failed to terminate instances %v in region %s: %w", instanceIdsChunk, region, err)
 				}
 
 				err = ec2Client.WaitUntilInstanceTerminated(&ec2.DescribeInstancesInput{
@@ -607,7 +607,7 @@ func terminateInstances(cfg *config.Config, ec2Clients map[string]ec2Client, ins
 				})
 				if err != nil {
 					log.Errorf("[AWS] Failed to wait for terminated instances: %v, err: %s", instanceIdsChunk, err)
-					errChan <- err
+					errChan <- fmt.Errorf("failed to wait for the termination of instances %v in region %s: %w", instanceIdsChunk, region, err)
 				}
 			}
 		}(r, i)
@@ -795,8 +795,12 @@ func stopInstances(cfg *config.Config, ec2Clients map[string]ec2Client, asgClien
 					InstanceIds: instanceIDs,
 				})
 				if err != nil {
-					log.Errorf("[AWS] Failed to fetch the ASG instances in region: %s, err: %s", region, err)
-					return
+					// without knowing the ASGs they can't be suspended, and a stopped ASG instance would be terminated by its ASG,
+					// so this chunk is not stopped; the next chunks are looked up on their own
+					chunkNames := compactInstanceNames(instanceIDs, instIDNames)
+					log.Errorf("[AWS] Failed to fetch the ASG instances in region: %s, the instances are not stopped: %s, err: %s", region, chunkNames, err)
+					errChan <- fmt.Errorf("failed to stop instances %s in region %s, their auto scaling groups could not be looked up: %w", chunkNames, region, err)
+					continue
 				}
 
 				for _, instance := range asgInstances.AutoScalingInstances {
@@ -822,9 +826,12 @@ func stopInstances(cfg *config.Config, ec2Clients map[string]ec2Client, asgClien
 							&(&types.S{S: "RemoveFromLoadBalancerLowPriority"}).S,
 						},
 					}); err != nil {
-						log.Errorf("[AWS] Failed to suspend ASG %v for instance %s, err: %s", instance.AutoScalingGroupName, compactInstanceName, err.Error())
+						log.Errorf("[AWS] Failed to suspend ASG %s for instance %s in region %s, the instance is not stopped, err: %s",
+							aws.StringValue(instance.AutoScalingGroupName), compactInstanceName, region, err.Error())
 						// Do not stop the instance if the ASG cannot be suspended otherwise the ASG will terminate the instance
 						instanceIDs = removeInstance(instanceIDs, instanceId)
+						errChan <- fmt.Errorf("failed to stop instance %s in region %s, its auto scaling group %s could not be suspended: %w",
+							compactInstanceName, region, aws.StringValue(instance.AutoScalingGroupName), err)
 					}
 				}
 
@@ -841,33 +848,25 @@ func stopInstances(cfg *config.Config, ec2Clients map[string]ec2Client, asgClien
 						}
 					}
 
-					stopInstancesNames := ""
-					for _, inst := range instanceIDs {
-						name := instIDNames[*inst]
-						stopInstancesNames += fmt.Sprintf("\n%s:%s", *inst, name)
-					}
+					stopInstancesNames := compactInstanceNames(instanceIDs, instIDNames)
 					if cfg.DryRun {
 						log.Infof("[AWS] Dry-run set, instances are not stopped in region %s (%d): %v", region, len(instanceIDs), stopInstancesNames)
 					} else {
 						log.Infof("[AWS] Sending request to stop instances in region %s (%d): %v", region, len(instanceIDs), stopInstancesNames)
 						if _, err := ec2Clients[region].StopInstances(&ec2.StopInstancesInput{InstanceIds: instanceIDs}); err != nil {
-							errChan <- err
+							errChan <- logError(fmt.Errorf("failed to stop instances %s in region %s: %w", stopInstancesNames, region, err))
 						}
 					}
 
 					if len(spotInstanceIDs) > 0 {
-						spotInstanceNames := ""
-						for _, inst := range spotInstanceIDs {
-							name := instIDNames[*inst]
-							spotInstanceNames += fmt.Sprintf("\n%s:%s", *inst, name)
-						}
+						spotInstanceNames := compactInstanceNames(spotInstanceIDs, instIDNames)
 
 						if cfg.DryRun {
 							log.Infof("[AWS] Dry-run set, spot instances are not terminated in region %s (%d): %v", region, len(spotInstanceIDs), spotInstanceNames)
 						} else {
 							log.Infof("[AWS] Sending request to terminate spot instances in region %s (%d): %v", region, len(spotInstanceIDs), spotInstanceNames)
 							if _, err := ec2Clients[region].TerminateInstances(&ec2.TerminateInstancesInput{InstanceIds: spotInstanceIDs}); err != nil {
-								errChan <- err
+								errChan <- logError(fmt.Errorf("failed to terminate spot instances %s in region %s: %w", spotInstanceNames, region, err))
 							}
 						}
 					} else {
@@ -918,7 +917,7 @@ func stopDatabases(cfg *config.Config, rdsClients map[string]rdsClient, database
 				if _, err := rdsClients[region].StopDBInstance(&rds.StopDBInstanceInput{
 					DBInstanceIdentifier: &db.Name,
 				}); err != nil {
-					errChan <- err
+					errChan <- logError(fmt.Errorf("failed to stop database %s in region %s: %w", db.Name, region, err))
 				}
 			}
 		}(r, db)
@@ -1164,11 +1163,13 @@ func deleteCfStack(cfClient cfClient, rdsClient rdsClient, ec2Client ec2Client, 
 	}
 	describeStacksInput := &cloudformation.DescribeStacksInput{StackName: &stack.Name}
 	if err := cfClient.WaitUntilStackDeleteComplete(describeStacksInput); err != nil {
-		if stacks, describeErr := cfClient.DescribeStacks(describeStacksInput); describeErr == nil && stacks.Stacks != nil {
-			cfStack := *stacks.Stacks[0]
-			err = fmt.Errorf("[AWS] Cloudformation stack: %s, region: %s, is in status %s with reason: %s", *cfStack.StackName, region, *cfStack.StackStatus, *cfStack.StackStatusReason)
-		} else {
+		stacks, describeErr := cfClient.DescribeStacks(describeStacksInput)
+		if describeErr != nil {
 			log.Warnf("[AWS] Failed to describe stack: %s, region: %s for status, err: %s", stack.Name, region, describeErr)
+		} else if stacks != nil && len(stacks.Stacks) > 0 {
+			cfStack := stacks.Stacks[0]
+			err = fmt.Errorf("[AWS] Cloudformation stack: %s, region: %s, is in status %s with reason: %s",
+				aws.StringValue(cfStack.StackName), region, aws.StringValue(cfStack.StackStatus), aws.StringValue(cfStack.StackStatusReason))
 		}
 		log.Errorf("[AWS] Failed to wait for delete complete of CloudFormation stack: %s, err: %s", stack.Name, err)
 		return err
@@ -1584,9 +1585,12 @@ func deleteVpcWithDependencies(ec2Client ec2Client, stackName string, vpcId stri
 	_, err = ec2Client.DeleteVpc(&ec2.DeleteVpcInput{
 		VpcId: &vpcId,
 	})
-	if err != nil && err.(awserr.Error).Code() != "InvalidVpcID.NotFound" {
-		log.Errorf("[AWS] Failed to delete VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
-		return err
+	if err != nil {
+		// a VPC that is already gone is not a failure, any other error is, including one that is not an AWS error
+		if awsErr, ok := err.(awserr.Error); !ok || awsErr.Code() != "InvalidVpcID.NotFound" {
+			log.Errorf("[AWS] Failed to delete VPC: %s in stack: %s, err: %s", vpcId, stackName, err)
+			return err
+		}
 	}
 
 	return nil
@@ -1814,12 +1818,13 @@ func deleteVolumes(cfg *config.Config, cloudType types.CloudType, ec2Clients map
 					}
 
 					if detachError != nil {
-						log.Infof("[AWS] Skip volume %s:%s as it can not be detached by [%s].", vol.Name, vol.ID, detachError)
+						log.Errorf("[AWS] Skip volume %s:%s in region %s as it can not be detached by [%s].", vol.Name, vol.ID, region, detachError)
+						errChan <- fmt.Errorf("failed to delete volume %s:%s in region %s, it could not be detached: %w", vol.Name, vol.ID, region, detachError)
 						continue
 					}
 					log.Infof("[AWS] Delete volume: %s:%s", vol.Name, vol.ID)
 					if _, err := ec2Client.DeleteVolume(&ec2.DeleteVolumeInput{VolumeId: &vol.ID}); err != nil {
-						errChan <- err
+						errChan <- logError(fmt.Errorf("failed to delete volume %s:%s in region %s: %w", vol.Name, vol.ID, region, err))
 					}
 				}
 			}
@@ -1886,8 +1891,8 @@ func deleteImages(cfg *config.Config, cloudType types.CloudType, ec2Clients map[
 				} else {
 					log.Infof("[AWS] Delete image: %s:%s", image.Name, image.ID)
 					if _, err := ec2Client.DeregisterImage(&ec2.DeregisterImageInput{ImageId: &image.ID}); err != nil {
-						log.Errorf("[AWS] Unable to delete image: %s because: %s", image.ID, err.Error())
-						errChan <- errors.New(image.ID)
+						log.Errorf("[AWS] Unable to delete image: %s in region %s because: %s", image.ID, region, err.Error())
+						errChan <- fmt.Errorf("failed to delete image %s:%s in region %s: %w", image.Name, image.ID, region, err)
 					}
 				}
 			}
@@ -2043,7 +2048,7 @@ func cleanupStorages(cfg *config.Config, s3Clients map[string]s3Client, storageC
 				}
 				if listObjectsErr != nil {
 					log.Errorf("[AWS] Failed to list objects of the bucket %s, skipping its cleanup: %s", bucketName, listObjectsErr)
-					errChan <- listObjectsErr
+					errChan <- fmt.Errorf("failed to clean up S3 bucket %s in region %s, its objects could not be listed: %w", bucketName, region, listObjectsErr)
 					continue
 				}
 				for _, object := range objects {
@@ -2061,8 +2066,8 @@ func cleanupStorages(cfg *config.Config, s3Clients map[string]s3Client, storageC
 							_, deleteObjectErr := s3Client.DeleteObject(deleteObjectInput)
 
 							if deleteObjectErr != nil {
-								log.Errorf("[AWS] Failed to delete object: '%s'", deleteObjectErr)
-								errChan <- deleteObjectErr
+								log.Errorf("[AWS] Failed to delete object '%s' of S3 bucket '%s': %s", aws.StringValue(object.Key), bucketName, deleteObjectErr)
+								errChan <- fmt.Errorf("failed to delete object %s of S3 bucket %s in region %s: %w", aws.StringValue(object.Key), bucketName, region, deleteObjectErr)
 							} else {
 								log.Infof("[AWS] Deleted object: '%s'", *object.Key)
 								cleanedUpStorage += *object.Size
@@ -2085,8 +2090,8 @@ func cleanupStorages(cfg *config.Config, s3Clients map[string]s3Client, storageC
 						_, deleteErr := s3Client.DeleteBucket(deleteInput)
 
 						if deleteErr != nil {
-							log.Errorf("[AWS] Failed to delete S3 bucket: '%s'", deleteErr)
-							errChan <- deleteErr
+							log.Errorf("[AWS] Failed to delete S3 bucket '%s': %s", bucketName, deleteErr)
+							errChan <- fmt.Errorf("failed to delete S3 bucket %s in region %s: %w", bucketName, region, deleteErr)
 						} else {
 							log.Infof("[AWS] S3 bucket deleted successfully: '%s'", bucketName)
 						}
@@ -3007,7 +3012,9 @@ func getDatabases(cfg *config.Config, cloudType types.CloudType, rdsClients map[
 					ResourceName: db.DBInstanceArn,
 				})
 				if err != nil {
-					log.Debugf("[AWS] Cannot list tags for DB: %s", *db.DBName)
+					// without its tags the ignore and owner labels of the database are unknown, so it must not be acted on
+					log.Errorf("[AWS] Failed to list the tags of database %s in region %s, it is skipped, err: %s", aws.StringValue(db.DBInstanceIdentifier), region, err)
+					continue
 				}
 				d := newDatabase(cfg, cloudType, *db, tags)
 				if d.State == types.Running && len(d.Owner) == 0 {
@@ -3059,6 +3066,23 @@ func getNameIDPairs(instances []*types.Instance) (instIDNames map[string]string,
 		instanceIDs = append(instanceIDs, &inst.ID)
 	}
 	return
+}
+
+// logError logs err at the place it happens and returns it. The action logs the returned errors only when the whole
+// batch has finished, so without this line a run that is cancelled in the meantime would lose the failure.
+func logError(err error) error {
+	log.Errorf("[AWS] %s", err)
+	return err
+}
+
+// compactInstanceNames returns the instances as a comma separated list of "id:name" pairs, for logs and error messages.
+func compactInstanceNames(instanceIDs []*string, instIDNames map[string]string) string {
+	names := make([]string, 0, len(instanceIDs))
+	for _, instanceID := range instanceIDs {
+		id := aws.StringValue(instanceID)
+		names = append(names, fmt.Sprintf("%s:%s", id, instIDNames[id]))
+	}
+	return strings.Join(names, ", ")
 }
 
 func removeInstance(originalIDs []*string, instanceID *string) (instanceIDs []*string) {

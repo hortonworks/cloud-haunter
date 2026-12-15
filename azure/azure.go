@@ -161,6 +161,13 @@ func (p azureProvider) GetStacks() ([]*types.Stack, error) {
 	return stacks, nil
 }
 
+// logError logs err at the place it happens and returns it. The action logs the returned errors only when the whole
+// batch has finished, so without this line a run that is cancelled in the meantime would lose the failure.
+func logError(err error) error {
+	log.Errorf("[AZURE] %s", err)
+	return err
+}
+
 func (p azureProvider) GetResources() ([]*types.Resource, error) {
 	return nil, fmt.Errorf("[AZURE] Getting resources: %w", types.ErrNotSupported)
 }
@@ -227,7 +234,10 @@ func (p azureProvider) GetInstances() ([]*types.Instance, error) {
 				for ssVms.More() {
 					page, err := ssVms.NextPage(context.Background())
 					if err != nil {
-						log.Errorf("[AZURE] Failed to fetch the next scale set list, err: %s", err.Error())
+						// the pager doesn't move past a failed page, so without the break a lasting error would loop forever
+						log.Errorf("[AZURE] Failed to fetch the instances of scale set %s in resource group %s, its remaining instances are left out, err: %s",
+							*scaleSet.Name, resourceGroupName, err.Error())
+						break
 					}
 					for _, vm := range page.Value {
 						if viewResult, err := p.vmScaleSetVMClient.GetInstanceView(context.Background(), resourceGroupName, *scaleSet.Name, *vm.InstanceID, nil); err != nil {
@@ -372,8 +382,8 @@ func terminateInstances(client vmDeleteClient, instances []*types.Instance, dryR
 				log.Infof("[AZURE] Terminating instance %s", instance.Name)
 				_, err := client.BeginDelete(context.Background(), instance.Metadata[ResourceGroupName], instance.Name, nil)
 				if err != nil {
-					log.Errorf("[AZURE] Failed to terminate instance %s, err: %s", instance.Name, err.Error())
-					errChan <- err
+					log.Errorf("[AZURE] Failed to terminate instance %s in resource group %s, err: %s", instance.Name, instance.Metadata[ResourceGroupName], err.Error())
+					errChan <- fmt.Errorf("failed to terminate instance %s in resource group %s: %w", instance.Name, instance.Metadata[ResourceGroupName], err)
 				} else {
 					log.Debugf("[AZURE] Instance stopped: %s", instance.Name)
 				}
@@ -411,7 +421,7 @@ func (p azureProvider) TerminateStacks(stacks *types.StackContainer) []error {
 				if strings.Contains(err.Error(), "ScopeLocked") {
 					log.Warnf("[AZURE] Resource group %s has a resource lock, so it can not be deleted", rgName)
 				} else {
-					errs = append(errs, err)
+					errs = append(errs, logError(fmt.Errorf("failed to delete resource group %s: %w", rgName, err)))
 				}
 			}
 		}
@@ -467,7 +477,7 @@ func stopInstances(vmClient vmDeallocateClient, scaleSetVMClient scaleSetVMDeall
 				_, err = vmClient.BeginDeallocate(context.Background(), instance.Metadata[ResourceGroupName], instance.Name, nil)
 			}
 			if err != nil {
-				errChan <- err
+				errChan <- logError(fmt.Errorf("failed to stop instance %s in resource group %s: %w", instance.Name, instance.Metadata[ResourceGroupName], err))
 			} else {
 				log.Debugf("[AZURE] Instance stopped: %s", instance.Name)
 			}
@@ -496,8 +506,8 @@ func (p azureProvider) StopDatabases(databases *types.DatabaseContainer) (errs [
 		} else {
 			_, err := p.dbClient.BeginStop(context.Background(), database.Metadata[ResourceGroupName], database.Name, nil)
 			if err != nil {
-				log.Errorf("[AZURE] Failed to stop database: %s", database.Name)
-				errs = append(errs, err)
+				log.Errorf("[AZURE] Failed to stop database %s in resource group %s, err: %s", database.Name, database.Metadata[ResourceGroupName], err.Error())
+				errs = append(errs, fmt.Errorf("failed to stop database %s in resource group %s: %w", database.Name, database.Metadata[ResourceGroupName], err))
 				continue
 			}
 		}
@@ -567,8 +577,8 @@ func (p azureProvider) DeleteDatabases(databases *types.DatabaseContainer) []err
 			} else {
 				_, err := p.dbClient.BeginDelete(context.Background(), database.Metadata[ResourceGroupName], database.Name, nil)
 				if err != nil {
-					log.Errorf("[AZURE] Failed to delete database: %s", database.Name)
-					errChan <- err
+					log.Errorf("[AZURE] Failed to delete database %s in resource group %s, err: %s", database.Name, database.Metadata[ResourceGroupName], err.Error())
+					errChan <- fmt.Errorf("failed to delete database %s in resource group %s: %w", database.Name, database.Metadata[ResourceGroupName], err)
 				}
 			}
 		}(database)
@@ -715,14 +725,14 @@ func (p azureProvider) CleanupStorages(storageContainer *types.StorageContainer,
 				containerUrls, err := p.getContainerUrls(*storage)
 				if err != nil {
 					log.Errorf("[AZURE] Failed to get containers for storage account %s, err: %s", storage.Name, err)
-					errorChan <- err
+					errorChan <- fmt.Errorf("failed to clean up storage account %s, its containers could not be listed: %w", storage.Name, err)
 					continue
 				}
 				for _, containerUrl := range *containerUrls {
 					blobs, err := p.getBlobsInContainer(*storage, containerUrl)
 					if err != nil {
 						log.Errorf("[AZURE] Failed to list blobs in container %s , err: %s", containerUrl.String(), err)
-						errorChan <- err
+						errorChan <- fmt.Errorf("failed to clean up container %s of storage account %s, its blobs could not be listed: %w", containerUrl.String(), storage.Name, err)
 						continue
 					}
 					for _, blob := range *blobs {
@@ -731,8 +741,8 @@ func (p azureProvider) CleanupStorages(storageContainer *types.StorageContainer,
 							if !p.cfg.DryRun {
 								_, err := containerUrl.NewBlobURL(blob.Name).Delete(context.Background(), azblob.DeleteSnapshotsOptionInclude, azblob.BlobAccessConditions{})
 								if err != nil {
-									log.Errorf("[AZURE] Failed to delete blob %s in storage account %s", blob.Name, storage.Name)
-									errorChan <- err
+									log.Errorf("[AZURE] Failed to delete blob %s in storage account %s, err: %s", blob.Name, storage.Name, err.Error())
+									errorChan <- fmt.Errorf("failed to delete blob %s in storage account %s: %w", blob.Name, storage.Name, err)
 								} else {
 									cleanedUpStorage += *blob.Properties.ContentLength
 								}
@@ -776,7 +786,7 @@ func deleteImages(imagesClient imagesClient, imagesToDelete []azureImage, existi
 							_, err := imagesClient.BeginDelete(context.Background(), resourceGroup, *i.Name, nil)
 							if err != nil {
 								log.Errorf("[AZURE] Unable to delete image: %s because: %s", ai.ID, err.Error())
-								errorChan <- errors.New(ai.ID)
+								errorChan <- fmt.Errorf("failed to delete image %s: %w", ai.ID, err)
 							}
 						}
 					}(image, imageToDelete)
